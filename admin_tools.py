@@ -1,0 +1,191 @@
+"""Owner-only member directory and resumable notification broadcasts."""
+import html
+import re
+import time
+
+from shop import DIGITS, inline, ShopError
+
+
+class AdminTools:
+    def __init__(self, bot):
+        self.bot, self.api, self.db = bot, bot.api, bot.store.db
+        self.owner = bot.owner_id
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS members (
+                user_id INTEGER PRIMARY KEY, username TEXT, display_name TEXT
+            );
+            CREATE TABLE IF NOT EXISTS notify_draft (
+                owner_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, source_message INTEGER,
+                prompt_message INTEGER, target INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS notify_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+                source_message INTEGER NOT NULL, target INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active', reported INTEGER NOT NULL DEFAULT 0,
+                next_attempt INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS notify_targets (
+                job_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(job_id,user_id)
+            );
+            CREATE INDEX IF NOT EXISTS notify_target_state ON notify_targets(job_id,state,user_id);
+            INSERT OR IGNORE INTO members(user_id,username)
+                SELECT user_id,username FROM shop_orders WHERE username IS NOT NULL ORDER BY id DESC;
+            INSERT OR IGNORE INTO members(user_id,username)
+                SELECT user_id,username FROM shop_drafts WHERE username IS NOT NULL;
+            INSERT OR IGNORE INTO members(user_id) SELECT user_id FROM users;
+            INSERT OR IGNORE INTO members(user_id) SELECT user_id FROM rules_pending;
+            INSERT OR IGNORE INTO members(user_id) SELECT user_id FROM rules_acceptances;
+            INSERT OR IGNORE INTO members(user_id) SELECT user_id FROM shop_drafts;
+            INSERT OR IGNORE INTO members(user_id) SELECT user_id FROM shop_orders;
+        ''')
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(notify_jobs)')}
+        if 'next_attempt' not in columns:
+            self.db.execute('ALTER TABLE notify_jobs ADD COLUMN next_attempt INTEGER NOT NULL DEFAULT 0')
+        # If the process died during a send, do not risk delivering it twice.
+        with self.db:
+            self.db.execute("UPDATE notify_targets SET state='unknown' WHERE state='sending'")
+
+    def record(self, sender):
+        uid = sender['id']
+        username = sender.get('username')
+        username = username.strip().lstrip('@') if isinstance(username, str) else ''
+        if not re.fullmatch(r'[A-Za-z0-9_]{1,64}', username): username = None
+        names = [sender.get('first_name'), sender.get('last_name')]
+        display = ' '.join(''.join(ch for ch in x if ch.isprintable()).strip() for x in names if isinstance(x, str)).strip()[:120] or None
+        with self.db:
+            self.db.execute('''INSERT INTO members(user_id,username,display_name) VALUES (?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
+                display_name=COALESCE(excluded.display_name,members.display_name)''', (uid,username,display))
+
+    def list_members(self):
+        rows = self.db.execute('SELECT username,display_name FROM members ORDER BY user_id').fetchall()
+        if not rows:
+            self.api.send(self.owner, 'هنوز عضوی ثبت نشده است.')
+            return
+        lines = [f'اعضای ربات: {len(rows)} نفر']
+        for i,(username,name) in enumerate(rows,1):
+            label = '@'+username if username else (name or 'نام ثبت نشده')
+            line = f'{i}. {label}'
+            if sum(len(html.escape(x, quote=False))+1 for x in lines)+len(html.escape(line, quote=False))>3000:
+                self.api.send(self.owner,'\n'.join(lines)); lines=['ادامه اعضا:']
+            lines.append(line)
+        self.api.send(self.owner,'\n'.join(lines))
+
+    def draft(self):
+        return self.db.execute('SELECT stage,source_message,prompt_message,target FROM notify_draft WHERE owner_id=?',(self.owner,)).fetchone()
+
+    def cancel(self):
+        with self.db: self.db.execute('DELETE FROM notify_draft WHERE owner_id=?',(self.owner,))
+
+    def start(self):
+        if self.db.execute("SELECT 1 FROM notify_jobs WHERE state='active' LIMIT 1").fetchone():
+            self.api.send(self.owner,'یک اطلاع‌رسانی در حال ارسال است؛ پس از پایان دوباره تلاش کنید.')
+            return
+        with self.db:
+            self.db.execute("INSERT INTO notify_draft(owner_id,stage) VALUES (?, 'message') ON CONFLICT(owner_id) DO UPDATE SET stage='message', source_message=NULL,prompt_message=NULL,target=NULL",(self.owner,))
+        self.api.send(self.owner,'پیام اطلاع‌رسانی را بفرستید؛ متن یا رسانه پذیرفته می‌شود. برای لغو «انصراف» را بفرستید.')
+
+    def count_prompt(self):
+        total = self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0]
+        result = self.api.send_inline(self.owner,f'به چند نفر ارسال شود؟ عدد را بفرستید یا همه اعضا را انتخاب کنید. اعضای فعلی: {total}',inline([[('همه اعضا','notify:all'),('لغو','notify:cancel')]]))
+        mid = result.get('message_id') if isinstance(result,dict) else None
+        if type(mid) is not int or mid <= 0: raise ShopError('شناسه پیام اطلاع‌رسانی دریافت نشد.')
+        with self.db: self.db.execute("UPDATE notify_draft SET stage='count',prompt_message=? WHERE owner_id=?",(mid,self.owner))
+
+    def confirm_prompt(self, target):
+        row=self.draft()
+        if not row or row[0]!='count': return
+        total=self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0]
+        target=min(target,total)
+        if target < 1:
+            self.cancel(); self.api.send(self.owner,'هنوز عضوی برای اطلاع‌رسانی وجود ندارد.'); return
+        self.api.send(self.owner,'پیش‌نمایش پیام:')
+        self.api.call('copyMessage',{'chat_id':self.owner,'from_chat_id':self.owner,'message_id':row[1]})
+        result=self.api.send_inline(self.owner,f'این پیام برای {target} نفر ارسال شود؟',inline([[('تأیید ارسال','notify:send'),('لغو','notify:cancel')]]))
+        mid=result.get('message_id') if isinstance(result,dict) else None
+        if type(mid) is not int or mid<=0: raise ShopError('شناسه پیام تأیید دریافت نشد.')
+        with self.db: self.db.execute("UPDATE notify_draft SET stage='confirm',prompt_message=?,target=? WHERE owner_id=?",(mid,target,self.owner))
+
+    def handle_message(self, message):
+        text = message.get('text')
+        text = text.strip() if isinstance(text,str) else ''
+        if text in ('دیدن اعضا','اعضا'):
+            self.cancel(); self.list_members(); return True
+        if text in ('اطلاع رسانی','اطلاع‌رسانی'):
+            self.start(); return True
+        row=self.draft()
+        if not row: return False
+        if text in ('انصراف','لغو','/cancel','/start','منوی اصلی','منو','/admin'):
+            self.cancel(); self.api.send(self.owner,'اطلاع‌رسانی لغو شد.'); return True
+        if row[0]=='message':
+            mid=message.get('message_id')
+            if type(mid) is not int or mid <= 0 or not (text or any(message.get(k) for k in ('photo','video','document','audio','voice','sticker','animation'))):
+                self.api.send(self.owner,'لطفاً یک متن یا رسانه معتبر بفرستید.'); return True
+            with self.db: self.db.execute("UPDATE notify_draft SET source_message=? WHERE owner_id=?",(mid,self.owner))
+            self.count_prompt(); return True
+        if row[0]=='count':
+            n=text.translate(DIGITS)
+            if not n.isascii() or not n.isdigit() or len(n)>9 or int(n)<1:
+                self.api.send(self.owner,'عدد صحیح بزرگ‌تر از صفر بفرستید یا همه اعضا را انتخاب کنید.'); return True
+            self.confirm_prompt(int(n)); return True
+        self.api.send(self.owner,'برای ارسال یا لغو از دکمه‌های پیش‌نمایش استفاده کنید.')
+        return True
+
+    def callback(self, query, uid, mid):
+        data=query.get('data',''); row=self.draft() if uid==self.owner else None
+        def answer(text): self.api.call('answerCallbackQuery',{'callback_query_id':query['id'],'text':text})
+        if not row or row[2]!=mid or data not in ('notify:all','notify:cancel','notify:send'):
+            answer('دسترسی مجاز نیست یا درخواست منقضی شده است.'); return
+        if data=='notify:cancel':
+            self.cancel(); answer('لغو شد.'); self.api.send(self.owner,'اطلاع‌رسانی لغو شد.'); return
+        if data=='notify:all' and row[0]=='count':
+            answer('همه اعضا انتخاب شدند.'); self.confirm_prompt(self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0]); return
+        if data=='notify:send' and row[0]=='confirm':
+            with self.db:
+                cur=self.db.execute('INSERT INTO notify_jobs(owner_id,source_message,target) VALUES (?,?,?)',(uid,row[1],row[3]))
+                self.db.execute('INSERT INTO notify_targets(job_id,user_id) SELECT ?,user_id FROM members ORDER BY user_id',(cur.lastrowid,))
+                self.db.execute('DELETE FROM notify_draft WHERE owner_id=?',(uid,))
+            answer('ارسال آغاز شد.'); self.api.send(uid,'ارسال اطلاع‌رسانی آغاز شد.'); return
+        answer('این دکمه دیگر معتبر نیست.')
+
+    def flush(self, batch=10):
+        job=self.db.execute("SELECT id,owner_id,source_message,target FROM notify_jobs WHERE state='active' AND next_attempt<=? ORDER BY id LIMIT 1",(int(time.time()),)).fetchone()
+        if job:
+            jid,owner,source,target=job
+            for _ in range(batch):
+                ok=self.db.execute("SELECT COUNT(*) FROM notify_targets WHERE job_id=? AND state='sent'",(jid,)).fetchone()[0]
+                row=self.db.execute("SELECT user_id FROM notify_targets WHERE job_id=? AND state='pending' ORDER BY user_id LIMIT 1",(jid,)).fetchone()
+                if ok>=target or not row:
+                    with self.db: self.db.execute("UPDATE notify_jobs SET state='done' WHERE id=?",(jid,))
+                    break
+                uid=row[0]
+                with self.db: self.db.execute("UPDATE notify_targets SET state='sending' WHERE job_id=? AND user_id=?",(jid,uid))
+                try:
+                    self.api.call('copyMessage',{'chat_id':uid,'from_chat_id':owner,'message_id':source})
+                    outcome='sent'
+                except Exception as error:
+                    if getattr(error, 'code', None) == 429:
+                        delay = max(1, min(int(getattr(error, 'retry_after', 5)), 300))
+                        with self.db:
+                            self.db.execute("UPDATE notify_targets SET state='pending' WHERE job_id=? AND user_id=?",(jid,uid))
+                            self.db.execute("UPDATE notify_jobs SET next_attempt=? WHERE id=?",(int(time.time())+delay,jid))
+                        break
+                    # A network error can occur after the server accepted a copy.
+                    # Record uncertainty instead of asserting that delivery failed.
+                    outcome='failed' if type(getattr(error, 'code', None)) is int else 'unknown'
+                with self.db: self.db.execute('UPDATE notify_targets SET state=? WHERE job_id=? AND user_id=?',(outcome,jid,uid))
+                time.sleep(0.05)
+        jobs=self.db.execute("SELECT id,owner_id,target FROM notify_jobs WHERE state='done' AND reported=0 ORDER BY id LIMIT 10").fetchall()
+        for jid,owner,target in jobs:
+            counts=dict(self.db.execute('SELECT state,COUNT(*) FROM notify_targets WHERE job_id=? GROUP BY state',(jid,)).fetchall())
+            text=f"نتیجه اطلاع‌رسانی: {counts.get('sent',0)} ارسال موفق از هدف {target}؛ {counts.get('failed',0)} ناموفق."
+            if counts.get('unknown'): text+=f"\nوضعیت {counts['unknown']} ارسال به‌علت قطع برنامه نامشخص است."
+            try:
+                self.api.send(owner,text)
+                with self.db: self.db.execute('UPDATE notify_jobs SET reported=1 WHERE id=?',(jid,))
+            except Exception:
+                pass
+
+    def active(self):
+        return self.db.execute("SELECT 1 FROM notify_jobs WHERE state='active' LIMIT 1").fetchone() is not None

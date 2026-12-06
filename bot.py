@@ -18,11 +18,12 @@ import urllib.error
 import urllib.request
 
 from shop import Shop, ShopError
+from admin_tools import AdminTools
 
 ROOT = Path(__file__).resolve().parent
 API_BASE = "https://api.splus.ir/bot"
 MAIN = [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"], ["پیگیری سفارش"]]
-ADMIN = [["ساخت کد تخفیف", "لیست کدهای تخفیف"], ["غیرفعال‌سازی کد", "منوی اصلی"]]
+ADMIN = [["ساخت کد تخفیف", "لیست کدهای تخفیف"], ["اطلاع رسانی", "دیدن اعضا"], ["غیرفعال‌سازی کد", "منوی اصلی"]]
 CANCEL = "انصراف"
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 CODE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -436,6 +437,7 @@ class Bot:
         self.support_username = support_username.lstrip("@")
         self.root = ROOT
         self.shop = Shop(self)
+        self.admin_tools = AdminTools(self)
 
     def handle_callback(self, query):
         query_id = query.get("id")
@@ -446,6 +448,13 @@ class Bot:
         sender = query.get("from") or {}
         chat = message.get("chat") or {}
         uid, chat_id, mid = sender.get("id"), chat.get("id"), message.get("message_id")
+        if isinstance(data, str) and data.startswith("notify:"):
+            if (type(uid) is int and uid > 0 and chat.get("type") == "private" and chat_id == uid
+                    and type(mid) is int and mid > 0):
+                self.admin_tools.callback(query, uid, mid)
+            else:
+                self.api.call("answerCallbackQuery", {"callback_query_id": query_id, "text": "درخواست معتبر نیست."})
+            return
         if isinstance(data, str) and data.startswith("shop:"):
             if (isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
                     and chat.get("type") == "private" and chat_id == uid
@@ -482,6 +491,9 @@ class Bot:
         uid, chat_id = sender.get("id"), chat.get("id")
         if chat.get("type") != "private" or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0 or chat_id != uid:
             return
+        self.admin_tools.record(sender)
+        if uid == self.owner_id and self.admin_tools.handle_message(message):
+            return
         text = message.get("text")
         if text not in ("/start", "منوی اصلی", "منو", "/admin", "خرید ربات", "پشتیبانی", "ارتباط با سازنده", "انصراف") and self.shop.message(uid, sender, message):
             return
@@ -504,7 +516,7 @@ class Bot:
                 self.api.send(chat_id, "این بخش فقط برای مالک ربات است.")
                 return
             self.store.state(uid, None)
-            self.api.send(chat_id, "پنل مالک: مدیریت کدهای تخفیف", ADMIN)
+            self.api.send(chat_id, "پنل مالک: مدیریت کدها، اعضا و اطلاع‌رسانی", ADMIN)
         elif text == CANCEL:
             self.shop.reset(uid)
             self.store.state(uid, None)
@@ -612,7 +624,8 @@ def run():
     while True:
         try:
             bot.shop.flush()
-            payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
+            bot.admin_tools.flush()
+            payload = {"timeout": 1 if bot.admin_tools.active() else 25, "allowed_updates": ["message", "callback_query"]}
             offset = store.offset()
             if offset is not None:
                 payload["offset"] = offset
