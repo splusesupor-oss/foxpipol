@@ -47,14 +47,14 @@ def keypad(rows):
 
 def styled(text):
     """Documented HTML formatting; escape all content before adding tags."""
-    return "<blockquote><b>" + html.escape(str(text), quote=False) + "</b></blockquote>"
+    return "<b>" + html.escape(str(text), quote=False) + "</b>"
 
 
 def styled_markdown(text):
-    """Alternative documented MarkdownV2: quote and bold every line."""
+    """Alternative documented MarkdownV2: bold each non-empty line."""
     special = re.compile(r"([_\*\[\]()~`>#+=|{}.!\\-])")
     lines = str(text).split("\n")
-    return "\n".join(">*" + special.sub(r"\\\1", line or " ") + "*" for line in lines)
+    return "\n".join("*" + special.sub(r"\\\1", line) + "*" if line else "" for line in lines)
 
 
 class ApiError(Exception):

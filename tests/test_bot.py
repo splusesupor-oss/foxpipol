@@ -42,7 +42,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("فعال نیست", self.api.sent[-1][1])
 
     def test_format_and_escaping(self):
-        self.assertEqual(bot.styled('سلام <test> & "x"'), '<blockquote><b>سلام &lt;test&gt; &amp; "x"</b></blockquote>')
+        self.assertEqual(bot.styled('سلام <test> & "x"'), '<b>سلام &lt;test&gt; &amp; "x"</b>')
         class API(bot.Api):
             def call(self, method, payload=None, **kwargs):
                 self.data = method, payload
@@ -147,7 +147,7 @@ class ApiDiagnosticsTests(unittest.TestCase):
 class FormatFallbackTests(unittest.TestCase):
     def test_markdownv2_escaping_and_lines(self):
         self.assertEqual(bot.styled_markdown("سلام *خوب*\nA.B-C"),
-                         ">*سلام \\*خوب\\**\n>*A\\.B\\-C*")
+                         "*سلام \\*خوب\\**\n*A\\.B\\-C*")
 
     def test_format_error_uses_documented_markdown_with_same_keyboard(self):
         class FakeApi(bot.Api):
@@ -161,7 +161,7 @@ class FormatFallbackTests(unittest.TestCase):
         api = FakeApi()
         api.send(5, "سلام.\nخوبی؟")
         self.assertEqual([c[1]["parse_mode"] for c in api.calls], ["HTML", "MarkdownV2"])
-        self.assertEqual(api.calls[1][1]["text"], ">*سلام\\.*\n>*خوبی؟*")
+        self.assertEqual(api.calls[1][1]["text"], "*سلام\\.*\n*خوبی؟*")
         self.assertEqual(api.calls[0][1]["reply_markup"], api.calls[1][1]["reply_markup"])
 
     def test_non_format_or_non_400_does_not_retry(self):
