@@ -9,8 +9,16 @@ import bot
 class FakeApi:
     def __init__(self):
         self.sent = []
+        self.photos = []
+        self.calls = []
     def send(self, chat_id, text, rows=bot.MAIN):
         self.sent.append((chat_id, text, rows))
+    def send_purchase_rules(self, chat_id):
+        self.photos.append(chat_id)
+        return {"message_id": len(self.photos) + 100}
+    def call(self, method, payload):
+        self.calls.append((method, payload))
+        return True
 
 
 def event(uid, text, *, chat_type="private", chat_id=None):
@@ -39,7 +47,8 @@ class BotTests(unittest.TestCase):
         self.app.handle(event(self.user, "ارتباط با سازنده"))
         self.assertIn("@osine1", self.api.sent[-1][1])
         self.app.handle(event(self.user, "خرید ربات"))
-        self.assertIn("فعال نیست", self.api.sent[-1][1])
+        self.assertEqual(self.api.photos, [self.user])
+        self.assertTrue(self.store.is_rules_pending(self.user, 101))
 
     def test_format_and_escaping(self):
         self.assertEqual(bot.styled('سلام <test> & "x"'), '<b>سلام &lt;test&gt; &amp; "x"</b>')
@@ -209,6 +218,82 @@ class FormatFallbackTests(unittest.TestCase):
         self.assertEqual(bot.classify_error('Bad Request: invalid reply_markup'), 'keyboard')
         self.assertEqual(bot.classify_error('Bad Request: chat not found'), 'chat')
         self.assertIsNone(bot.classify_error('Unknown failure'))
+
+
+class PurchaseRulesTests(BotTests):
+    def callback(self, sender, chat_id, mid, data):
+        return {"callback_query": {"id": "query", "from": {"id": sender}, "data": data,
+                 "message": {"message_id": mid, "chat": {"id": chat_id, "type": "private"}}}}
+
+    def test_accept_and_cancel_with_scoped_pending(self):
+        self.app.handle(event(self.user, "خرید ربات"))
+        self.app.handle(self.callback(self.user + 1, self.user, 101, "rules:accept:v1"))
+        self.assertTrue(self.store.is_rules_pending(self.user, 101))
+        self.assertIsNone(self.store.db.execute("SELECT * FROM rules_acceptances").fetchone())
+        self.app.handle(self.callback(self.user, self.user, 101, "rules:accept:v1"))
+        row = self.store.db.execute("SELECT user_id,version FROM rules_acceptances").fetchone()
+        self.assertEqual(row, (self.user, bot.RULES_VERSION))
+        self.assertIn("خرید فعلاً فعال نیست", self.api.sent[-1][1])
+        self.assertFalse(self.store.is_rules_pending(self.user, 101))
+        count = len(self.api.sent)
+        self.app.handle(self.callback(self.user, self.user, 101, "rules:accept:v1"))
+        self.assertEqual(len(self.api.sent), count)
+        self.assertEqual(self.api.calls[-1][0], "answerCallbackQuery")
+        self.assertIn("معتبر نیست", self.api.calls[-1][1]["text"])
+
+        another = self.user + 2
+        self.app.handle(event(another, "خرید ربات"))
+        self.app.handle(self.callback(another, another, 102, "rules:cancel:v1"))
+        self.assertIn("خرید لغو شد", self.api.sent[-1][1])
+        self.assertFalse(self.store.is_rules_pending(another, 102))
+        self.assertIsNone(self.store.db.execute("SELECT * FROM rules_acceptances WHERE user_id=?", (another,)).fetchone())
+
+    def test_old_message_button_rejected_after_new_purchase(self):
+        self.app.handle(event(self.user, "خرید ربات"))
+        self.app.handle(event(self.user, "خرید ربات"))
+        self.app.handle(self.callback(self.user, self.user, 101, "rules:accept:v1"))
+        self.assertTrue(self.store.is_rules_pending(self.user, 102))
+        self.assertIsNone(self.store.db.execute("SELECT * FROM rules_acceptances").fetchone())
+
+    def test_photo_payload_and_documented_inline_buttons(self):
+        from email import policy
+        from email.parser import BytesParser
+        class Capture(bot.Api):
+            def __init__(self): self.args = None
+            def call(self, method, payload=None, **kwargs):
+                self.args = method, payload, kwargs
+                return {"message_id": 5}
+        api = Capture()
+        api.send_purchase_rules(self.user)
+        method, payload, kwargs = api.args
+        self.assertEqual(method, "sendPhoto")
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertEqual(payload["caption"], bot.styled(bot.PURCHASE_RULES))
+        self.assertLessEqual(len(bot.PURCHASE_RULES), 1024)
+        self.assertEqual([b["text"] for b in payload["reply_markup"]["inline_keyboard"][0]], ["تأیید قوانین", "لغو"])
+        image = kwargs["photo_file"].read_bytes()
+        self.assertTrue(image.startswith(b"\xff\xd8"))
+        body, content_type = bot.multipart_photo(payload, image)
+        raw = ("Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n").encode() + body
+        form = BytesParser(policy=policy.default).parsebytes(raw)
+        parts = {item.get_param("name", header="content-disposition"): item for item in form.iter_parts()}
+        self.assertEqual(parts["photo"].get_payload(decode=True), image)
+        self.assertEqual(parts["caption"].get_payload(decode=True).decode(), bot.styled(bot.PURCHASE_RULES))
+        self.assertEqual(json.loads(parts["reply_markup"].get_payload(decode=True)), bot.RULES_KEYBOARD)
+
+    def test_photo_uses_bold_markdown_if_html_rejected(self):
+        class Capture(bot.Api):
+            def __init__(self): self.calls = []
+            def call(self, method, payload=None, **kwargs):
+                self.calls.append((method, dict(payload), kwargs))
+                if len(self.calls) == 1:
+                    raise bot.api_failure(method, 400, description="can't parse entities")
+                return {"message_id": 1}
+        api = Capture()
+        api.send_purchase_rules(self.user)
+        self.assertEqual([a[1]["parse_mode"] for a in api.calls], ["HTML", "MarkdownV2"])
+        self.assertEqual(api.calls[1][1]["caption"], bot.styled_markdown(bot.PURCHASE_RULES))
+        self.assertEqual(api.calls[1][1]["reply_markup"], bot.RULES_KEYBOARD)
 
 
 if __name__ == "__main__":

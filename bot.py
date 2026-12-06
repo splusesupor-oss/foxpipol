@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import ssl
 import sqlite3
@@ -23,6 +24,18 @@ ADMIN = [["ساخت کد تخفیف", "لیست کدهای تخفیف"], ["غی�
 CANCEL = "انصراف"
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 CODE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+RULES_VERSION = "v1"
+RULES_IMAGE = ROOT / "assets" / "purchase_rules.jpg"
+PURCHASE_RULES = (
+    "بستن دسترسی برای ربات\n"
+    "هر دسترسی مخصوصا ارسال پیام یا ریم کردن عضو ها باعث هیچ شدن اشتراک و خاموش شدن ربات خواهد شد\n\n"
+    "فعال بودن یا ادمین بود هر رباتی قبل از فعال سازی روباه در گروه باعث هیچ شدن اشتراک و خاموشی ربات میشود خواهشاً قبل از فعال سازی هر رباتی در گروه هست اخراج کنید\n\n"
+    "ارسال هرگونه محتوای ضد قوانین ربات سروش پلاس و سیاسی جمهوری اسلامی ایران باعث اخطار اولیه خاموشی ربات یا گزارش شما به پشتیبانی میشود"
+)
+RULES_KEYBOARD = {"inline_keyboard": [[
+    {"text": "تأیید قوانین", "callback_data": "rules:accept:v1"},
+    {"text": "لغو", "callback_data": "rules:cancel:v1"},
+]]}
 
 
 def load_env(path=ROOT / ".env"):
@@ -153,14 +166,39 @@ def network_failure(method, error):
     return ApiError(f"خطا در {method}: {message}.")
 
 
+def multipart_photo(fields, photo):
+    """Construct the documented multipart/form-data payload for sendPhoto."""
+    boundary = "foxora-" + secrets.token_hex(16)
+    chunks = []
+    for name, value in fields.items():
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        else:
+            value = str(value)
+        chunks.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").encode("ascii"))
+        chunks.append(value.encode("utf-8") + b"\r\n")
+    chunks.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"rules.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n").encode("ascii"))
+    chunks.append(photo + b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
 class Api:
     def __init__(self, token):
         self._base = API_BASE + token + "/"
 
-    def call(self, method, payload=None, *, timeout=40):
-        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    def call(self, method, payload=None, *, timeout=40, photo_file=None):
+        if photo_file is not None:
+            try:
+                photo = Path(photo_file).read_bytes()
+            except OSError:
+                raise ApiError("تصویر قوانین در پوشه ربات پیدا نشد یا خوانده نشد.") from None
+            body, content_type = multipart_photo(payload or {}, photo)
+        else:
+            body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json"
         request = urllib.request.Request(self._base + method, data=body,
-                                         headers={"Content-Type": "application/json"})
+                                         headers={"Content-Type": content_type})
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.load(response)
@@ -214,6 +252,26 @@ class Api:
             raise
 
 
+    def send_purchase_rules(self, chat_id):
+        payload = {"chat_id": chat_id, "caption": styled(PURCHASE_RULES),
+                   "parse_mode": "HTML", "reply_markup": RULES_KEYBOARD}
+        try:
+            return self.call("sendPhoto", payload, photo_file=RULES_IMAGE)
+        except ApiError as error:
+            if error.code != 400 or error.category != "format":
+                raise
+            html_error = str(error)
+        payload["caption"] = styled_markdown(PURCHASE_RULES)
+        payload["parse_mode"] = "MarkdownV2"
+        try:
+            return self.call("sendPhoto", payload, photo_file=RULES_IMAGE)
+        except ApiError as error:
+            if error.code == 400 and error.category == "format":
+                raise ApiError(f"قالب HTML: {html_error} | قالب MarkdownV2: {error}",
+                               code=400, category="format") from None
+            raise
+
+
 class Store:
     def __init__(self, path):
         # Private files even on shared Android storage, where supported.
@@ -223,6 +281,13 @@ class Store:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, state TEXT, discount_code TEXT);
+            CREATE TABLE IF NOT EXISTS rules_pending (
+                user_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL,
+                version TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rules_acceptances (
+                user_id INTEGER PRIMARY KEY, version TEXT NOT NULL, accepted_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS discounts (
                 code TEXT PRIMARY KEY, kind TEXT NOT NULL, value INTEGER NOT NULL,
                 max_uses INTEGER, uses INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1
@@ -254,6 +319,20 @@ class Store:
     def save_code(self, uid, code):
         with self.db:
             self.db.execute("INSERT INTO users (user_id,state,discount_code) VALUES (?,NULL,?) ON CONFLICT(user_id) DO UPDATE SET state=NULL,discount_code=excluded.discount_code", (uid, code))
+
+    def set_rules_pending(self, uid, message_id):
+        with self.db:
+            self.db.execute("INSERT INTO rules_pending(user_id,message_id,version) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET message_id=excluded.message_id,version=excluded.version", (uid, message_id, RULES_VERSION))
+
+    def is_rules_pending(self, uid, message_id):
+        return self.db.execute("SELECT 1 FROM rules_pending WHERE user_id=? AND message_id=? AND version=?", (uid, message_id, RULES_VERSION)).fetchone() is not None
+
+    def finish_rules(self, uid, message_id, accepted):
+        with self.db:
+            cur = self.db.execute("DELETE FROM rules_pending WHERE user_id=? AND message_id=? AND version=?", (uid, message_id, RULES_VERSION))
+            if cur.rowcount and accepted:
+                self.db.execute("INSERT INTO rules_acceptances(user_id,version,accepted_at) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET version=excluded.version,accepted_at=excluded.accepted_at", (uid, RULES_VERSION, int(time.time())))
+            return bool(cur.rowcount)
 
     def code(self, code):
         return self.db.execute("SELECT kind,value,max_uses,uses,active FROM discounts WHERE code=?", (code,)).fetchone()
@@ -315,7 +394,36 @@ class Bot:
         self.owner_username = owner_username.lstrip("@")
         self.support_username = support_username.lstrip("@")
 
+    def handle_callback(self, query):
+        query_id = query.get("id")
+        if not isinstance(query_id, str) or not query_id:
+            return
+        data = query.get("data")
+        message = query.get("message") or {}
+        sender = query.get("from") or {}
+        chat = message.get("chat") or {}
+        uid, chat_id, mid = sender.get("id"), chat.get("id"), message.get("message_id")
+        valid = (data in ("rules:accept:v1", "rules:cancel:v1")
+                 and isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
+                 and chat.get("type") == "private" and chat_id == uid
+                 and isinstance(mid, int) and not isinstance(mid, bool) and mid > 0
+                 and self.store.is_rules_pending(uid, mid))
+        self.api.call("answerCallbackQuery", {"callback_query_id": query_id,
+                      **({"text": "این درخواست دیگر معتبر نیست."} if not valid else {})})
+        if not valid:
+            return
+        accepted = data == "rules:accept:v1"
+        if accepted:
+            self.api.send(chat_id, "قوانین تأیید شد. خرید فعلاً فعال نیست؛ پلن و روش پرداخت هنوز تنظیم نشده است.")
+        else:
+            self.api.send(chat_id, "خرید لغو شد. به منوی اصلی بازگشتید.")
+        self.store.finish_rules(uid, mid, accepted)
+
     def handle(self, update):
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            self.handle_callback(callback)
+            return
         message = update.get("message")
         if not isinstance(message, dict):
             return
@@ -355,7 +463,11 @@ class Bot:
             self.api.send(chat_id, "کد تخفیف موردنظر را بفرستید. برای لغو بنویسید: انصراف", ADMIN)
         elif text == "خرید ربات":
             self.store.state(uid, None)
-            self.api.send(chat_id, "خرید فعلاً فعال نیست؛ پلن و روش پرداخت هنوز تنظیم نشده است.")
+            sent = self.api.send_purchase_rules(chat_id)
+            message_id = sent.get("message_id") if isinstance(sent, dict) else None
+            if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+                raise ApiError("ارسال قوانین تأیید نشد؛ شناسه پیام معتبر دریافت نشد.")
+            self.store.set_rules_pending(uid, message_id)
         elif text == "کد تخفیف":
             self.store.state(uid, "discount")
             self.api.send(chat_id, "کد تخفیف را ارسال کنید. برای لغو بنویسید: انصراف")
@@ -435,7 +547,7 @@ def run():
     last_error_at = 0.0
     while True:
         try:
-            payload = {"timeout": 25, "allowed_updates": ["message"]}
+            payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
             offset = store.offset()
             if offset is not None:
                 payload["offset"] = offset
