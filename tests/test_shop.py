@@ -1,0 +1,152 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from bot import Bot, Store
+from shop import CODE, PLANS, group_link, phone_number
+
+
+class MockApi:
+    def __init__(self):
+        self.sent=[]; self.calls=[]; self.next_id=100; self.fail_owner=False
+    def send(self, chat_id, text, *args):
+        self.sent.append(('text',chat_id,text,None)); self.next_id+=1
+        return {'message_id':self.next_id}
+    def send_inline(self, chat_id, text, markup):
+        self.sent.append(('inline',chat_id,text,markup)); self.next_id+=1
+        return {'message_id':self.next_id}
+    def edit_inline(self, chat_id, mid, text, markup):
+        self.sent.append(('edit',chat_id,text,markup)); return {'message_id':mid}
+    def send_picture(self, chat_id, text, markup, **kwargs):
+        if self.fail_owner and chat_id==999: raise RuntimeError('offline')
+        self.sent.append(('photo',chat_id,text,(markup,kwargs))); self.next_id+=1
+        return {'message_id':self.next_id}
+    def send_purchase_rules(self, chat_id):
+        self.next_id+=1; return {'message_id':self.next_id}
+    def call(self, method, payload, **kwargs):
+        self.calls.append((method,payload)); return True
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(); self.store=Store(Path(self.temp.name)/'db.sqlite3')
+        self.api=MockApi(); self.bot=Bot(self.api,self.store,999,'owner','support'); self.nextmsg=500
+    def tearDown(self):
+        self.store.db.close(); self.temp.cleanup()
+    def message(self,uid,text=None,*,username=None,photo=None):
+        self.nextmsg+=1
+        message={'chat':{'id':uid,'type':'private'},'from':{'id':uid},'message_id':self.nextmsg}
+        if username is not None: message['from']['username']=username
+        if text is not None: message['text']=text
+        if photo is not None: message['photo']=[{'file_id':photo}]
+        self.bot.handle({'message':message})
+        return message
+    def cb(self,uid,mid,data):
+        self.bot.handle({'callback_query':{'id':'q123','from':{'id':uid},'data':data,'message':{'message_id':mid,'chat':{'id':uid,'type':'private'}}}})
+    def prepare(self,uid=111,username='buyer'):
+        self.message(uid,'خرید ربات',username=username)
+        self.cb(uid,self.api.next_id,'rules:accept:v1')
+        self.message(uid,'https://splus.ir/example_group',username=username)
+        if not username: self.message(uid,'۰۹۱۲۱۲۳۴۵۶۷')
+        return self.bot.shop.draft(uid)['plan_message']
+    def discount(self,uid,planmid,username='buyer'):
+        self.cb(uid,planmid,'shop:coupon')
+        self.message(uid,CODE,username=username)
+    def receipt(self,uid,planmid,days,username='buyer'):
+        self.cb(uid,planmid,f'shop:plan:{days}')
+        draft=self.bot.shop.draft(uid); self.assertEqual(draft['stage'],'pay')
+        self.cb(uid,draft['payment_message'],'shop:receipt')
+        return self.message(uid,username=username,photo='valid-photo-id')
+    def test_end_to_end_discount_receipt_owner_approval_and_tracking(self):
+        pm=self.prepare()
+        self.discount(111,pm)
+        edit=self.api.sent[-2]
+        self.assertEqual(edit[0],'edit')
+        for expected in ('30 روزه » 160,000','37 روزه » 190,000','40 روزه » 220,000','5 روزه » 30,000'):
+            self.assertIn(expected,edit[2])
+        self.assertEqual(len(edit[3]['inline_keyboard']),8)
+        receipt=self.receipt(111,pm,30)
+        order=self.bot.shop.order(1)
+        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,160000,CODE,'pending'))
+        self.assertRegex(order['tracking'],r'^\d{4}$')
+        self.bot.shop.flush()
+        customer=[a for a in self.api.sent if a[0]=='inline' and a[1]==111 and 'سفارش شما ثبت شد' in a[2]]
+        owner=[a for a in self.api.sent if a[0]=='photo' and a[1]==999]
+        self.assertEqual(len(customer),1);self.assertEqual(len(owner),1)
+        self.assertEqual(owner[0][3][1]['photo_id'],'valid-photo-id')
+        self.assertEqual(len(owner[0][3][0]['inline_keyboard']),2)
+        self.bot.handle({'message':receipt}); self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_orders').fetchone()[0],1)
+        self.cb(111,777,'shop:approve:1'); self.assertEqual(self.bot.shop.order(1)['status'],'pending')
+        self.cb(999,777,'shop:approve:1'); self.assertEqual(self.bot.shop.order(1)['status'],'approved')
+        self.bot.shop.flush(); self.assertTrue(any('حداقل تا 5 دقیقه' in x[2] for x in self.api.sent))
+        self.message(111,'پیگیری سفارش'); self.message(111,order['tracking'])
+        self.assertIn('تأیید شده',self.api.sent[-1][2])
+        self.message(112,'پیگیری سفارش'); self.message(112,order['tracking'])
+        self.assertIn('پیدا نشد',self.api.sent[-1][2])
+        self.assertFalse(self.bot.shop.coupon_available(111,'buyer'))
+        self.assertFalse(self.bot.shop.coupon_available(112,'BUYER'))
+    def test_reject_releases_coupon_and_persists_outbox(self):
+        pm=self.prepare(); self.discount(111,pm); self.receipt(111,pm,37)
+        self.api.fail_owner=True; self.bot.shop.flush()
+        self.assertEqual(self.bot.shop.order(1)['owner_sent'],0)
+        self.api.fail_owner=False; self.bot.shop.flush(); self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
+        self.cb(999,777,'shop:reject:1');self.bot.shop.flush()
+        self.assertEqual(self.bot.shop.order(1)['status'],'rejected')
+        self.assertTrue(self.bot.shop.coupon_available(111,'buyer'))
+        self.assertTrue(any('نامعتبر بودن' in x[2] for x in self.api.sent))
+        self.message(111,'پیگیری سفارش');self.message(111,self.bot.shop.order(1)['tracking'])
+        self.assertIn('لغو شده',self.api.sent[-1][2])
+    def test_reservation_blocks_other_username_and_cancel_releases(self):
+        p1=self.prepare(111,'SameName');self.discount(111,p1,'SameName')
+        self.cb(111,p1,'shop:plan:30')
+        self.assertFalse(self.bot.shop.coupon_available(222,'samename'))
+        draft=self.bot.shop.draft(111)
+        self.cb(111,draft['payment_message'],'shop:cancel')
+        self.assertTrue(self.bot.shop.coupon_available(222,'samename'))
+    def test_short_plan_never_gets_discount_or_consumes_coupon(self):
+        pm=self.prepare();self.discount(111,pm);self.receipt(111,pm,5)
+        row=self.bot.shop.order(1)
+        self.assertEqual(row['amount'],PLANS[5]); self.assertIsNone(row['coupon'])
+        self.assertTrue(self.bot.shop.coupon_available(111,'buyer'))
+    def test_no_username_phone_and_invalid_receipt(self):
+        pm=self.prepare(111,None)
+        self.assertEqual(self.bot.shop.draft(111)['contact'],'09121234567')
+        self.cb(111,pm,'shop:plan:8'); payment=self.bot.shop.draft(111)['payment_message']
+        self.cb(111,payment,'shop:receipt');self.message(111,'این عکس نیست')
+        self.assertIn('عکس رسید',self.api.sent[-1][2])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_orders').fetchone()[0],0)
+    def test_copy_outputs_are_private_and_scoped(self):
+        pm=self.prepare();self.receipt(111,pm,8); self.bot.shop.flush()
+        self.cb(112,777,'shop:copy:tracking:1')
+        self.assertIn('دسترسی مجاز نیست',self.api.calls[-1][1]['text'])
+        self.cb(111,777,'shop:copy:tracking:1');self.assertEqual(self.api.sent[-1][2],self.bot.shop.order(1)['tracking'])
+        self.cb(999,777,'shop:copy:group:1');self.assertEqual(self.api.sent[-1][2],'https://splus.ir/example_group')
+    def test_owner_notification_survives_customer_delivery_failure(self):
+        pm=self.prepare(); self.receipt(111,pm,8)
+        original=self.api.send_inline
+        def fail_user(chat_id,text,markup):
+            if chat_id==111: raise RuntimeError('offline')
+            return original(chat_id,text,markup)
+        self.api.send_inline=fail_user
+        self.bot.shop.flush()
+        self.assertEqual(self.bot.shop.order(1)['customer_sent'],0)
+        self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
+
+    def test_start_does_not_abandon_payment_or_coupon_reservation(self):
+        pm=self.prepare(); self.discount(111,pm); self.cb(111,pm,'shop:plan:30')
+        before=self.bot.shop.draft(111)
+        self.message(111,'/start',username='buyer')
+        self.assertEqual(self.bot.shop.draft(111)['payment_message'],before['payment_message'])
+        self.assertFalse(self.bot.shop.coupon_available(222,'buyer'))
+        self.message(111,'خرید ربات',username='buyer')
+        self.assertEqual(self.bot.shop.draft(111)['payment_message'],before['payment_message'])
+
+    def test_validation(self):
+        self.assertIsNone(group_link('https://splus.ir.evil.com/x'))
+        self.assertIsNone(group_link('http://splus.ir/x'))
+        self.assertEqual(phone_number('۰۹۱۲۱۲۳۴۵۶۷'),'09121234567')
+        self.assertIsNone(phone_number('1234'))
+
+
+if __name__ == '__main__': unittest.main()

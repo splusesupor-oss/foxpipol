@@ -13,6 +13,15 @@ class FakeApi:
         self.calls = []
     def send(self, chat_id, text, rows=bot.MAIN):
         self.sent.append((chat_id, text, rows))
+    def send_inline(self, chat_id, text, markup):
+        self.sent.append((chat_id, text, markup))
+        return {"message_id": 400 + len(self.sent)}
+    def edit_inline(self, chat_id, message_id, text, markup):
+        self.sent.append((chat_id, text, markup))
+        return {"message_id": message_id}
+    def send_picture(self, chat_id, text, markup, **kwargs):
+        self.sent.append((chat_id, text, markup))
+        return {"message_id": 400 + len(self.sent)}
     def send_purchase_rules(self, chat_id):
         self.photos.append(chat_id)
         return {"message_id": len(self.photos) + 100}
@@ -41,7 +50,7 @@ class BotTests(unittest.TestCase):
 
     def test_menu_layout_and_contacts(self):
         self.app.handle(event(self.user, "/start"))
-        self.assertEqual(self.api.sent[-1][2], [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"]])
+        self.assertEqual(self.api.sent[-1][2], [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"], ["پیگیری سفارش"]])
         self.app.handle(event(self.user, "پشتیبانی"))
         self.assertIn("@Aifox_bot", self.api.sent[-1][1])
         self.app.handle(event(self.user, "ارتباط با سازنده"))
@@ -59,7 +68,7 @@ class BotTests(unittest.TestCase):
         api.send(12, "hello")
         self.assertEqual(api.data[0], "sendMessage")
         self.assertEqual(api.data[1]["parse_mode"], "HTML")
-        self.assertEqual(len(api.data[1]["reply_markup"]["keyboard"]), 2)
+        self.assertEqual(len(api.data[1]["reply_markup"]["keyboard"]), 3)
 
     def test_permission_discount_lifecycle_and_restart(self):
         self.app.handle(event(self.user, "/admin"))
@@ -73,15 +82,11 @@ class BotTests(unittest.TestCase):
         self.app.handle(event(self.owner, "ABC درصد ۲۰ ۳"))
         self.assertEqual(self.store.code("ABC"), ("percent", 20, 3, 0, 1))
         self.app.handle(event(self.user, "کد تخفیف"))
-        self.app.handle(event(self.user, "abc"))
-        self.assertEqual(self.store.user(self.user), (None, "ABC"))
-        self.assertEqual(self.store.code("ABC")[3], 0)
-        self.assertIn("فعلاً به سفارشی اعمال نشده", self.api.sent[-1][1])
+        self.assertIn("FOXPOLIBOT", self.api.sent[-1][1])
+        self.assertIsNone(self.store.user(self.user)[1])
         self.app.handle(event(self.owner, "غیرفعال‌سازی کد"))
         self.app.handle(event(self.owner, "abc"))
-        self.app.handle(event(self.user, "کد تخفیف"))
-        self.app.handle(event(self.user, "abc"))
-        self.assertIn("معتبر یا فعال نیست", self.api.sent[-1][1])
+        self.assertEqual(self.store.code("ABC")[4], 0)
         self.store.set_offset(104)
         path = self.store.db.execute("PRAGMA database_list").fetchone()[2]
         self.store.db.close()
@@ -233,7 +238,7 @@ class PurchaseRulesTests(BotTests):
         self.app.handle(self.callback(self.user, self.user, 101, "rules:accept:v1"))
         row = self.store.db.execute("SELECT user_id,version FROM rules_acceptances").fetchone()
         self.assertEqual(row, (self.user, bot.RULES_VERSION))
-        self.assertIn("خرید فعلاً فعال نیست", self.api.sent[-1][1])
+        self.assertIn("لینک گروه", self.api.sent[-1][1])
         self.assertFalse(self.store.is_rules_pending(self.user, 101))
         count = len(self.api.sent)
         self.app.handle(self.callback(self.user, self.user, 101, "rules:accept:v1"))

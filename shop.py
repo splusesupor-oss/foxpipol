@@ -1,0 +1,410 @@
+"""Manual-payment purchase workflow for the Soroush Plus bot."""
+from __future__ import annotations
+
+import re
+import secrets
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+
+PLANS = {5: 30000, 8: 45000, 16: 90000, 30: 190000, 37: 220000, 40: 250000}
+CODE = "FOXPOLIBOT"
+DISCOUNT = 30000
+CARD = "6277601447969161"
+CARD_IMAGE = "assets/payment_card.jpg"
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def inline(rows):
+    return {"inline_keyboard": [[{"text": text, "callback_data": data} for text, data in row] for row in rows]}
+
+
+def amount(value):
+    return f"{value:,} تومان"
+
+
+def group_link(text):
+    value = text.strip()
+    try:
+        url = urlsplit(value)
+        if url.scheme != "https" or (url.hostname or "").lower() not in {"splus.ir", "www.splus.ir"}:
+            return None
+        if url.username is not None or url.password is not None or url.port not in (None, 443):
+            return None
+        if not url.path.strip("/") or len(value) > 500 or any(ch.isspace() for ch in value):
+            return None
+        return value
+    except ValueError:
+        return None
+
+
+def phone_number(text):
+    value = re.sub(r"[\s()\-]", "", text.translate(DIGITS))
+    if re.fullmatch(r"09[0-9]{9}", value) or re.fullmatch(r"\+989[0-9]{9}", value) or re.fullmatch(r"989[0-9]{9}", value):
+        return value
+    return None
+
+
+def username_of(sender):
+    username = sender.get("username") if isinstance(sender, dict) else None
+    if not isinstance(username, str):
+        return None
+    username = username.strip().lstrip("@")
+    return username if re.fullmatch(r"[A-Za-z0-9_]{1,64}", username) else None
+
+
+def plan_view(has_discount):
+    rows, lines = [], ["اشتراک را انتخاب کنید:", ""]
+    for days, base in PLANS.items():
+        price = base - DISCOUNT if has_discount and days >= 30 else base
+        label = f"{days} روزه » {amount(price)}"
+        rows.append([(label, f"shop:plan:{days}")])
+        lines.append(label)
+    if has_discount:
+        lines.extend(["", "کد تخفیف برای پلن‌های ۳۰، ۳۷ و ۴۰ روزه اعمال شده است."])
+    lines.extend(["", "وارد کردن کد تخفیف"])
+    rows.append([("وارد کردن کد تخفیف", "shop:coupon")])
+    rows.append([("لغو", "shop:cancel")])
+    return "\n".join(lines), inline(rows)
+
+
+class ShopError(Exception):
+    pass
+
+
+class Shop:
+    def __init__(self, bot):
+        self.bot = bot
+        self.api = bot.api
+        self.db = bot.store.db
+        self.owner_id = bot.owner_id
+        self.db.executescript("""
+          CREATE TABLE IF NOT EXISTS shop_drafts (
+            user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, username TEXT,
+            group_link TEXT, contact TEXT, coupon INTEGER NOT NULL DEFAULT 0,
+            days INTEGER, price INTEGER, plan_message INTEGER, payment_message INTEGER
+          );
+          CREATE TABLE IF NOT EXISTS shop_tracking (user_id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS shop_reservations (
+            user_id INTEGER PRIMARY KEY, username TEXT COLLATE NOCASE UNIQUE
+          );
+          CREATE TABLE IF NOT EXISTS shop_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            source_message_id INTEGER NOT NULL, tracking TEXT NOT NULL UNIQUE,
+            username TEXT, contact TEXT NOT NULL, group_link TEXT NOT NULL,
+            days INTEGER NOT NULL, amount INTEGER NOT NULL, coupon TEXT,
+            receipt_file_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', customer_sent INTEGER NOT NULL DEFAULT 0,
+            owner_sent INTEGER NOT NULL DEFAULT 0, status_sent INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(user_id, source_message_id)
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS coupon_user_active ON shop_orders(user_id)
+            WHERE coupon='FOXPOLIBOT' AND status IN ('pending','approved');
+          CREATE UNIQUE INDEX IF NOT EXISTS coupon_username_active ON shop_orders(username COLLATE NOCASE)
+            WHERE coupon='FOXPOLIBOT' AND username IS NOT NULL AND status IN ('pending','approved');
+        """)
+        self.db.commit()
+        self.last_outbox_error = 0.0
+
+    def draft(self, uid):
+        row = self.db.execute("SELECT stage,username,group_link,contact,coupon,days,price,plan_message,payment_message FROM shop_drafts WHERE user_id=?", (uid,)).fetchone()
+        if not row:
+            return None
+        return dict(zip(("stage","username","group_link","contact","coupon","days","price","plan_message","payment_message"), row))
+
+    def update_draft(self, uid, **fields):
+        allowed = {"stage","username","group_link","contact","coupon","days","price","plan_message","payment_message"}
+        if not fields or not set(fields) <= allowed:
+            raise ValueError("invalid draft fields")
+        with self.db:
+            self.db.execute("UPDATE shop_drafts SET " + ",".join(f"{key}=?" for key in fields) + " WHERE user_id=?", (*fields.values(), uid))
+
+    def begin(self, uid, sender):
+        self.reset(uid)
+        with self.db:
+            self.db.execute("INSERT INTO shop_drafts(user_id,stage,username) VALUES (?, 'group', ?) ON CONFLICT(user_id) DO UPDATE SET stage='group', username=excluded.username,group_link=NULL,contact=NULL,coupon=0,days=NULL,price=NULL,plan_message=NULL,payment_message=NULL", (uid, username_of(sender)))
+        self.api.send(uid, "لینک گروه خودتون رو بفرستید.")
+
+    def reset(self, uid):
+        with self.db:
+            self.db.execute("DELETE FROM shop_drafts WHERE user_id=?", (uid,))
+            self.db.execute("DELETE FROM shop_reservations WHERE user_id=?", (uid,))
+            self.db.execute("DELETE FROM shop_tracking WHERE user_id=?", (uid,))
+
+    def cancel(self, uid):
+        self.reset(uid)
+        self.api.send(uid, "خرید لغو شد. به منوی اصلی بازگشتید.")
+
+    def coupon_available(self, uid, username):
+        used = self.db.execute("SELECT 1 FROM shop_orders WHERE coupon=? AND status IN ('pending','approved') AND (user_id=? OR (? IS NOT NULL AND username=? COLLATE NOCASE)) LIMIT 1", (CODE,uid,username,username)).fetchone()
+        held = self.db.execute("SELECT 1 FROM shop_reservations WHERE user_id!=? AND ? IS NOT NULL AND username=? COLLATE NOCASE LIMIT 1", (uid,username,username)).fetchone()
+        return not used and not held
+
+    def reserve_coupon(self, uid, username):
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.coupon_available(uid, username):
+                self.db.rollback()
+                return False
+            self.db.execute("INSERT INTO shop_reservations(user_id,username) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username", (uid,username))
+            self.db.commit()
+            return True
+        except sqlite3.IntegrityError:
+            self.db.rollback()
+            return False
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def show_plans(self, uid):
+        draft = self.draft(uid)
+        text, markup = plan_view(bool(draft['coupon']))
+        result = self.api.send_inline(uid, text, markup)
+        mid = result.get('message_id') if isinstance(result, dict) else None
+        if not isinstance(mid, int) or isinstance(mid, bool) or mid <= 0:
+            raise ShopError("شناسه پیام انتخاب اشتراک دریافت نشد.")
+        self.update_draft(uid, stage='plan', plan_message=mid, payment_message=None)
+
+    def update_plans(self, uid):
+        draft = self.draft(uid)
+        text, markup = plan_view(bool(draft['coupon']))
+        self.api.edit_inline(uid, draft['plan_message'], text, markup)
+        self.update_draft(uid, stage='plan')
+
+    def begin_payment(self, uid, days):
+        draft = self.draft(uid)
+        has_discount = bool(draft['coupon']) and days >= 30
+        if has_discount and not self.reserve_coupon(uid, draft['username']):
+            self.update_draft(uid, coupon=0)
+            self.api.send(uid, "این کد قبلاً برای شناسه یا یوزرنیم شما استفاده یا رزرو شده است. دوباره اشتراک را انتخاب کنید.")
+            self.update_plans(uid)
+            return
+        price = PLANS[days] - (DISCOUNT if has_discount else 0)
+        caption = (f"مبلغ: {amount(price)}\nتعداد روز: {days} روز\n"
+                   f"شماره کارت: {CARD}\nبنام: بشار\n"
+                   "مبلغ رو پرداخت کنید و روی گزینه ارسال رسید بزنید.")
+        keyboard = inline([[('ارسال رسید پرداخت', 'shop:receipt'), ('لغو', 'shop:cancel')],
+                           [('کپی شماره کارت', 'shop:copy:card')]])
+        result = self.api.send_picture(uid, caption, keyboard, photo_file=self.bot.root / CARD_IMAGE)
+        mid = result.get('message_id') if isinstance(result,dict) else None
+        if not isinstance(mid,int) or isinstance(mid,bool) or mid <= 0:
+            raise ShopError("شناسه پیام پرداخت دریافت نشد.")
+        self.update_draft(uid,stage='pay',days=days,price=price,payment_message=mid)
+
+    def _tracking(self):
+        start = secrets.randbelow(10000)
+        for shift in range(10000):
+            candidate = f"{(start + shift) % 10000:04d}"
+            if not self.db.execute("SELECT 1 FROM shop_orders WHERE tracking=?", (candidate,)).fetchone():
+                return candidate
+        raise ValueError("tracking_capacity")
+
+    def submit(self, uid, mid, photo_id):
+        row = self.db.execute("SELECT id FROM shop_orders WHERE user_id=? AND source_message_id=?", (uid,mid)).fetchone()
+        if row:
+            return row[0]
+        draft = self.draft(uid)
+        if not draft or draft['stage'] != 'receipt':
+            return None
+        uses_coupon = bool(draft['coupon']) and draft['days'] >= 30
+        if uses_coupon and not self.coupon_available(uid, draft['username']):
+            self.update_draft(uid,coupon=0,stage='plan')
+            self.api.send(uid, "این تخفیف اکنون رزرو یا استفاده شده است؛ لطفاً مبلغ و اشتراک را دوباره انتخاب کنید.")
+            self.update_plans(uid)
+            return None
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            tracking = self._tracking()
+            cur = self.db.execute("INSERT INTO shop_orders(user_id,source_message_id,tracking,username,contact,group_link,days,amount,coupon,receipt_file_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (uid,mid,tracking,draft['username'],draft['contact'],draft['group_link'],draft['days'],draft['price'],CODE if uses_coupon else None,photo_id,int(time.time())))
+            self.db.execute("DELETE FROM shop_drafts WHERE user_id=?", (uid,))
+            self.db.execute("DELETE FROM shop_reservations WHERE user_id=?", (uid,))
+            self.db.commit()
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            self.db.rollback()
+            self.api.send(uid, "این کد تخفیف هم‌زمان استفاده شده است؛ اشتراک را دوباره انتخاب کنید.")
+            self.update_draft(uid,coupon=0,stage='plan')
+            self.update_plans(uid)
+            return None
+        except ValueError:
+            self.db.rollback()
+            self.api.send(uid, "ظرفیت کدهای پیگیری پر شده است. لطفاً به پشتیبانی پیام دهید.")
+            return None
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def order(self, order_id):
+        row = self.db.execute("SELECT id,user_id,tracking,username,contact,group_link,days,amount,coupon,receipt_file_id,created_at,status,customer_sent,owner_sent,status_sent FROM shop_orders WHERE id=?",(order_id,)).fetchone()
+        if not row: return None
+        return dict(zip(('id','user_id','tracking','username','contact','group_link','days','amount','coupon','receipt_file_id','created_at','status','customer_sent','owner_sent','status_sent'), row))
+
+    def send_customer_order(self, order):
+        msg = (f"سفارش شما ثبت شد\n\nمبلغ پرداخت شده (اعلامی): {amount(order['amount'])}\n"
+               f"تعداد روز اشتراک: {order['days']} روز\nنسخه ربات: fox plus pro\n"
+               f"لینک گروه: {order['group_link']}\nکد پیگیری: {order['tracking']}\n"
+               "وضعیت: در حال انتظار تأیید؛ رسید هنوز بررسی نشده است.")
+        self.api.send_inline(order['user_id'],msg,inline([[('کپی کد پیگیری', f"shop:copy:tracking:{order['id']}")]]))
+        with self.db: self.db.execute("UPDATE shop_orders SET customer_sent=1 WHERE id=?",(order['id'],))
+
+    def send_owner_order(self, order):
+        date = datetime.fromtimestamp(order['created_at'],timezone(timedelta(hours=3,minutes=30))).strftime('%Y-%m-%d %H:%M')
+        msg = (f"سفارش شماره #{order['id']}\nنوع پرداخت: کارت به کارت\n"
+               f"مبلغ: {amount(order['amount'])}\nتعداد روز: {order['days']}\n"
+               f"لینک گروه: {order['group_link']}\nیوزنیم / شماره تلفن: {order['contact']}\n"
+               f"تاریخ ثبت: {date} (تهران)\nکد پیگیری: {order['tracking']}\nوضعیت: در انتظار تأیید")
+        oid = order['id']
+        keys = inline([[('تأیید سفارش',f'shop:approve:{oid}'),('رد سفارش',f'shop:reject:{oid}')],
+                       [('کپی شماره / یوزنیم',f'shop:copy:contact:{oid}'),('کپی لینک گروه',f'shop:copy:group:{oid}')]])
+        self.api.send_picture(self.owner_id,msg,keys,photo_id=order['receipt_file_id'])
+        with self.db: self.db.execute("UPDATE shop_orders SET owner_sent=1 WHERE id=?",(oid,))
+
+    def send_status(self, order):
+        msg = ("سفارش شما تایید شده حداقل تا 5 دقیقه دیگر به شما پیام میدیم"
+               if order['status']=='approved' else "سفارش شما به دلیل نامعتبر بودن رد شد")
+        self.api.send(order['user_id'],msg)
+        with self.db: self.db.execute("UPDATE shop_orders SET status_sent=1 WHERE id=? AND status=?",(order['id'],order['status']))
+
+    def flush(self):
+        # Pending delivery flags survive restarts; failed deliveries remain queued.
+        ids = [r[0] for r in self.db.execute("SELECT id FROM shop_orders WHERE customer_sent=0 OR (owner_sent=0 AND status='pending') OR (status!='pending' AND status_sent=0) ORDER BY id LIMIT 20")]
+        errors = False
+        for oid in ids:
+            order = self.order(oid)
+            tasks = []
+            if not order['customer_sent']:
+                tasks.append(self.send_customer_order)
+            if order['status']=='pending' and not order['owner_sent']:
+                tasks.append(self.send_owner_order)
+            if order['status']!='pending' and not order['status_sent']:
+                tasks.append(self.send_status)
+            for task in tasks:
+                try:
+                    task(order)
+                except Exception:
+                    errors = True
+        if errors and time.monotonic() - self.last_outbox_error >= 120:
+            self.last_outbox_error = time.monotonic()
+            print("ارسال سفارش به کاربر یا مالک ناموفق بود؛ پیام در صف می‌ماند. مالک باید ربات را /start کند.",flush=True)
+
+    def message(self, uid, sender, msg):
+        text = msg.get('text')
+        text = text.strip() if isinstance(text,str) else None
+        mid = msg.get('message_id')
+        if isinstance(mid, int) and self.db.execute("SELECT 1 FROM shop_orders WHERE user_id=? AND source_message_id=?", (uid, mid)).fetchone():
+            return True
+        if text == 'پیگیری سفارش':
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO shop_tracking(user_id) VALUES (?)", (uid,))
+            self.api.send(uid,"کد پیگیری چهار رقمی را وارد کنید.")
+            return True
+        if text == 'کد تخفیف':
+            self.api.send_inline(uid,"کد تخفیف ۳۰ هزار تومانی برای پلن‌های ۳۰، ۳۷ و ۴۰ روزه:\nFOXPOLIBOT\nهر شناسه و یوزرنیم یک بار؛ پس از تأیید سفارش مصرف می‌شود.",inline([[('کپی کد تخفیف','shop:copy:coupon')]]))
+            return True
+        if self.db.execute("SELECT 1 FROM shop_tracking WHERE user_id=?", (uid,)).fetchone():
+            tracking = (text or '').translate(DIGITS)
+            if not re.fullmatch(r'\d{4}',tracking,flags=re.ASCII):
+                self.api.send(uid,"کد پیگیری باید چهار رقم باشد.")
+                return True
+            row = self.db.execute("SELECT status FROM shop_orders WHERE user_id=? AND tracking=?",(uid,tracking)).fetchone()
+            if not row:
+                self.api.send(uid,"سفارشی با این کد برای حساب شما پیدا نشد.")
+                return True
+            label = {'pending':'در حال انتظار تأیید','approved':'تأیید شده','rejected':'لغو شده'}[row[0]]
+            self.api.send(uid,f"وضعیت سفارش {tracking}: {label}")
+            with self.db: self.db.execute("DELETE FROM shop_tracking WHERE user_id=?",(uid,))
+            return True
+        draft = self.draft(uid)
+        if not draft: return False
+        stage = draft['stage']
+        if stage == 'group':
+            link = group_link(text or '')
+            if not link:
+                self.api.send(uid,"لطفاً لینک معتبر گروه سروش‌پلاس را با https://splus.ir/ ارسال کنید.")
+                return True
+            username = username_of(sender)
+            self.update_draft(uid,group_link=link,username=username)
+            if username:
+                self.update_draft(uid,contact='@'+username)
+                self.show_plans(uid)
+            else:
+                self.update_draft(uid,stage='phone')
+                self.api.send(uid,"یوزنیم ندارید شماره تلفن همین حسابتان که سفارش ثبت میکنید رو بفرستید")
+            return True
+        if stage == 'phone':
+            phone = phone_number(text or '')
+            if not phone:
+                self.api.send(uid,"شماره تلفن معتبر را وارد کنید؛ مثلاً با ۰۹ یا +۹۸ شروع شود.")
+                return True
+            self.update_draft(uid,contact=phone)
+            self.show_plans(uid)
+            return True
+        if stage == 'coupon':
+            if (text or '').strip().upper() != CODE:
+                self.api.send(uid,"کد تخفیف معتبر نیست. دوباره وارد کنید یا از دکمه‌های انتخاب اشتراک استفاده کنید.")
+                return True
+            if not self.coupon_available(uid,draft['username']):
+                self.api.send(uid,"این کد قبلاً برای شناسه یا یوزرنیم شما مصرف یا رزرو شده است.")
+                return True
+            self.update_draft(uid,coupon=1)
+            self.update_plans(uid)
+            self.api.send(uid,"کد تخفیف برای پلن‌های ۳۰، ۳۷ و ۴۰ روزه اعمال شد.")
+            return True
+        if stage == 'receipt':
+            photos=msg.get('photo')
+            photo_id = photos[-1].get('file_id') if isinstance(photos,list) and photos and isinstance(photos[-1],dict) else None
+            mid = msg.get('message_id')
+            if not isinstance(photo_id,str) or not photo_id or not isinstance(mid,int) or isinstance(mid,bool) or mid <= 0:
+                self.api.send(uid,"لطفاً عکس رسید پرداخت را ارسال کنید.")
+                return True
+            self.submit(uid,mid,photo_id)
+            return True
+        return False
+
+    def callback(self, query, uid, chat_id, mid):
+        data=query.get('data','')
+        if not isinstance(data,str) or not data.startswith('shop:'):
+            return False
+        qid=query['id']
+        draft=self.draft(uid)
+        def answer(text=None):
+            payload={'callback_query_id':qid}
+            if text: payload['text']=text
+            self.api.call('answerCallbackQuery',payload)
+        if data == 'shop:copy:coupon':
+            answer(); self.api.send(uid,CODE); return True
+        if data.startswith('shop:copy:tracking:') or data.startswith('shop:copy:contact:') or data.startswith('shop:copy:group:'):
+            parts=data.split(':')
+            if len(parts)!=4 or not parts[3].isdigit(): answer('درخواست نامعتبر است.'); return True
+            order=self.order(int(parts[3])); kind=parts[2]
+            allowed=order and ((kind=='tracking' and uid==order['user_id']) or (kind in ('contact','group') and uid==self.owner_id))
+            if not allowed: answer('دسترسی مجاز نیست.'); return True
+            answer(); self.api.send(uid,{'tracking':order['tracking'],'contact':order['contact'],'group':order['group_link']}[kind]); return True
+        if data.startswith('shop:approve:') or data.startswith('shop:reject:'):
+            part=data.split(':')
+            if uid!=self.owner_id or len(part)!=3 or not part[2].isdigit(): answer('دسترسی مجاز نیست.'); return True
+            order=self.order(int(part[2]))
+            if not order or order['status']!='pending': answer('سفارش قبلاً بررسی شده است.'); return True
+            new_status='approved' if part[1]=='approve' else 'rejected'
+            with self.db:
+                changed=self.db.execute("UPDATE shop_orders SET status=?,status_sent=0 WHERE id=? AND status='pending'",(new_status,order['id'])).rowcount
+            answer('سفارش ثبت شد.' if changed else 'سفارش قبلاً بررسی شده است.')
+            return True
+        if data == 'shop:cancel':
+            if not draft or mid not in (draft['plan_message'],draft['payment_message']): answer('درخواست معتبر نیست.'); return True
+            answer(); self.cancel(uid); return True
+        if data == 'shop:copy:card':
+            if not draft or mid != draft['payment_message'] or draft['stage'] not in ('pay','receipt'): answer('درخواست معتبر نیست.'); return True
+            answer(); self.api.send(uid,CARD); return True
+        if data == 'shop:receipt':
+            if not draft or mid != draft['payment_message'] or draft['stage'] not in ('pay','receipt'): answer('درخواست معتبر نیست.'); return True
+            answer(); self.update_draft(uid,stage='receipt'); self.api.send(uid,"عکس رسید پرداخت را ارسال کنید."); return True
+        if data == 'shop:coupon':
+            if not draft or mid != draft['plan_message'] or draft['stage'] not in ('plan','coupon'): answer('درخواست معتبر نیست.'); return True
+            answer(); self.update_draft(uid,stage='coupon'); self.api.send(uid,"کد تخفیف را وارد کنید."); return True
+        if data.startswith('shop:plan:'):
+            value=data.rsplit(':',1)[-1]
+            if not draft or mid!=draft['plan_message'] or draft['stage'] not in ('plan','coupon') or not value.isdigit() or int(value) not in PLANS: answer('درخواست معتبر نیست.'); return True
+            answer(); self.begin_payment(uid,int(value)); return True
+        answer('درخواست نامعتبر است.'); return True

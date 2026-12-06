@@ -17,9 +17,11 @@ import time
 import urllib.error
 import urllib.request
 
+from shop import Shop, ShopError
+
 ROOT = Path(__file__).resolve().parent
 API_BASE = "https://api.splus.ir/bot"
-MAIN = [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"]]
+MAIN = [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"], ["پیگیری سفارش"]]
 ADMIN = [["ساخت کد تخفیف", "لیست کدهای تخفیف"], ["غیرفعال‌سازی کد", "منوی اصلی"]]
 CANCEL = "انصراف"
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -252,6 +254,34 @@ class Api:
             raise
 
 
+    def formatted_request(self, method, payload, field, text, **kwargs):
+        payload = dict(payload)
+        payload[field] = styled(text)
+        payload["parse_mode"] = "HTML"
+        try:
+            return self.call(method, payload, **kwargs)
+        except ApiError as error:
+            if error.code != 400 or error.category != "format":
+                raise
+        payload[field] = styled_markdown(text)
+        payload["parse_mode"] = "MarkdownV2"
+        return self.call(method, payload, **kwargs)
+
+    def send_inline(self, chat_id, text, markup):
+        return self.formatted_request("sendMessage", {"chat_id": chat_id, "reply_markup": markup}, "text", text)
+
+    def edit_inline(self, chat_id, message_id, text, markup):
+        return self.formatted_request("editMessageText", {"chat_id": chat_id, "message_id": message_id, "reply_markup": markup}, "text", text)
+
+    def send_picture(self, chat_id, text, markup, *, photo_file=None, photo_id=None):
+        payload = {"chat_id": chat_id, "reply_markup": markup}
+        if photo_id:
+            payload["photo"] = photo_id
+            return self.formatted_request("sendPhoto", payload, "caption", text)
+        if photo_file is None:
+            raise ApiError("عکس مورد نیاز موجود نیست.")
+        return self.formatted_request("sendPhoto", payload, "caption", text, photo_file=photo_file)
+
     def send_purchase_rules(self, chat_id):
         payload = {"chat_id": chat_id, "caption": styled(PURCHASE_RULES),
                    "parse_mode": "HTML", "reply_markup": RULES_KEYBOARD}
@@ -393,6 +423,8 @@ class Bot:
         self.api, self.store, self.owner_id = api, store, owner_id
         self.owner_username = owner_username.lstrip("@")
         self.support_username = support_username.lstrip("@")
+        self.root = ROOT
+        self.shop = Shop(self)
 
     def handle_callback(self, query):
         query_id = query.get("id")
@@ -403,6 +435,14 @@ class Bot:
         sender = query.get("from") or {}
         chat = message.get("chat") or {}
         uid, chat_id, mid = sender.get("id"), chat.get("id"), message.get("message_id")
+        if isinstance(data, str) and data.startswith("shop:"):
+            if (isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
+                    and chat.get("type") == "private" and chat_id == uid
+                    and isinstance(mid, int) and not isinstance(mid, bool) and mid > 0):
+                self.shop.callback(query, uid, chat_id, mid)
+            else:
+                self.api.call("answerCallbackQuery", {"callback_query_id": query_id, "text": "درخواست معتبر نیست."})
+            return
         valid = (data in ("rules:accept:v1", "rules:cancel:v1")
                  and isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
                  and chat.get("type") == "private" and chat_id == uid
@@ -414,7 +454,7 @@ class Bot:
             return
         accepted = data == "rules:accept:v1"
         if accepted:
-            self.api.send(chat_id, "قوانین تأیید شد. خرید فعلاً فعال نیست؛ پلن و روش پرداخت هنوز تنظیم نشده است.")
+            self.shop.begin(uid, sender)
         else:
             self.api.send(chat_id, "خرید لغو شد. به منوی اصلی بازگشتید.")
         self.store.finish_rules(uid, mid, accepted)
@@ -432,6 +472,8 @@ class Bot:
         if chat.get("type") != "private" or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0 or chat_id != uid:
             return
         text = message.get("text")
+        if text not in ("/start", "منوی اصلی", "منو", "/admin", "خرید ربات", "پشتیبانی", "ارتباط با سازنده", "انصراف") and self.shop.message(uid, sender, message):
+            return
         if not isinstance(text, str):
             self.api.send(chat_id, "لطفاً از دکمه‌ها استفاده کنید یا متن بفرستید.")
             return
@@ -439,8 +481,13 @@ class Bot:
         state, _ = self.store.user(uid)
         is_owner = uid == self.owner_id
         if text in ("/start", "منوی اصلی", "منو"):
+            with self.store.db:
+                self.store.db.execute("DELETE FROM shop_tracking WHERE user_id=?", (uid,))
             self.store.state(uid, None)
-            self.api.send(chat_id, "به ربات خرید خوش آمدید. یکی از گزینه‌ها را انتخاب کنید.")
+            draft = self.shop.draft(uid)
+            note = ("\nیک خرید در جریان دارید؛ از دکمه‌های پیام خرید برای ادامه یا لغو استفاده کنید."
+                    if draft else "")
+            self.api.send(chat_id, "به ربات خرید خوش آمدید. یکی از گزینه‌ها را انتخاب کنید." + note)
         elif text == "/admin":
             if not is_owner:
                 self.api.send(chat_id, "این بخش فقط برای مالک ربات است.")
@@ -448,6 +495,7 @@ class Bot:
             self.store.state(uid, None)
             self.api.send(chat_id, "پنل مالک: مدیریت کدهای تخفیف", ADMIN)
         elif text == CANCEL:
+            self.shop.reset(uid)
             self.store.state(uid, None)
             self.api.send(chat_id, "عملیات لغو شد.", ADMIN if is_owner and state in ("add", "disable") else MAIN)
         elif is_owner and text == "ساخت کد تخفیف":
@@ -462,6 +510,11 @@ class Bot:
             self.store.state(uid, "disable")
             self.api.send(chat_id, "کد تخفیف موردنظر را بفرستید. برای لغو بنویسید: انصراف", ADMIN)
         elif text == "خرید ربات":
+            draft = self.shop.draft(uid)
+            if draft and draft['stage'] in ('pay', 'receipt'):
+                self.api.send(chat_id, "یک خرید در مرحله پرداخت دارید؛ رسید را بفرستید یا از دکمه لغو همان پیام استفاده کنید.")
+                return
+            self.shop.reset(uid)
             self.store.state(uid, None)
             sent = self.api.send_purchase_rules(chat_id)
             message_id = sent.get("message_id") if isinstance(sent, dict) else None
@@ -547,6 +600,7 @@ def run():
     last_error_at = 0.0
     while True:
         try:
+            bot.shop.flush()
             payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
             offset = store.offset()
             if offset is not None:
@@ -561,6 +615,7 @@ def run():
                 if offset is not None and update_id < offset:
                     continue
                 bot.handle(update)
+                bot.shop.flush()
                 store.set_offset(update_id + 1)
                 offset = update_id + 1
             if last_error is not None:
@@ -569,8 +624,11 @@ def run():
         except KeyboardInterrupt:
             print("ربات متوقف شد.")
             return 0
-        except (ApiError, sqlite3.Error) as error:
-            if isinstance(error, ApiError):
+        except (ApiError, ShopError, sqlite3.Error) as error:
+            if isinstance(error, ShopError):
+                message = str(error)
+                delay = 5
+            elif isinstance(error, ApiError):
                 message = str(error)
                 delay = error.retry_after
             else:
