@@ -81,6 +81,26 @@ def classify_error(description):
     return None
 
 
+def format_error_detail(description):
+    """Extract only fixed parser categories; never log arbitrary API content."""
+    desc = description.lower() if isinstance(description, str) else ""
+    tag = re.search(r"unsupported (?:start )?tag\s+['\"]([^'\"]+)['\"]", desc)
+    if tag:
+        value = tag.group(1)
+        if value in {"blockquote", "b", "strong"}:
+            return f"برچسب {value} پشتیبانی نشد"
+        return "یک برچسب قالب پشتیبانی نشد"
+    if "reserved" in desc and "character" in desc:
+        return "کاراکتر ویژه از سوی تجزیه‌گر رد شد"
+    if "end of the entity" in desc or "end tag" in desc or "unclosed" in desc:
+        return "محدوده قالب بسته نشده تشخیص داده شد"
+    if "parse_mode" in desc or "parse mode" in desc:
+        return "حالت تجزیه قالب پشتیبانی نشد"
+    if "parse entities" in desc or "parse entity" in desc:
+        return "تجزیه قالب ناموفق بود"
+    return "جزئیات قالب مشخص نیست"
+
+
 def api_failure(method, code=None, *, retry_after=5, description=None):
     """Build diagnostics without printing the token-bearing URL or server text."""
     hints = {
@@ -101,6 +121,8 @@ def api_failure(method, code=None, *, retry_after=5, description=None):
     }
     if code == 400 and category:
         text = specific[category]
+        if category == "format":
+            text += " (" + format_error_detail(description) + ")"
     elif code in hints:
         text = hints[code]
     elif isinstance(code, int) and 500 <= code <= 599:
@@ -180,9 +202,16 @@ class Api:
             # message. Retry using the other documented rich-text syntax only.
             if error.code != 400 or error.category != "format":
                 raise
+            html_error = str(error)
         payload["text"] = styled_markdown(text)
         payload["parse_mode"] = "MarkdownV2"
-        return self.call("sendMessage", payload)
+        try:
+            return self.call("sendMessage", payload)
+        except ApiError as error:
+            if error.code == 400 and error.category == "format":
+                raise ApiError(f"قالب HTML: {html_error} | قالب MarkdownV2: {error}",
+                               code=400, category="format") from None
+            raise
 
 
 class Store:

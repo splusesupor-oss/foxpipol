@@ -186,6 +186,25 @@ class FormatFallbackTests(unittest.TestCase):
         self.assertEqual(result.exception.category, 'format')
         self.assertNotIn('secret', str(result.exception))
 
+    def test_both_format_failures_report_safe_separate_diagnostics(self):
+        class FakeApi(bot.Api):
+            def __init__(self): self.calls = 0
+            def call(self, method, payload=None, **kwargs):
+                self.calls += 1
+                description = ("can't parse entities: Unsupported start tag \"blockquote\" at byte offset 0"
+                               if self.calls == 1 else "can't parse entities: Character '>' is reserved secret")
+                raise bot.api_failure(method, 400, description=description)
+        api = FakeApi()
+        with self.assertRaises(bot.ApiError) as result:
+            api.send(1, "test")
+        message = str(result.exception)
+        self.assertIn("HTML", message)
+        self.assertIn("blockquote", message)
+        self.assertIn("MarkdownV2", message)
+        self.assertIn("کاراکتر ویژه", message)
+        self.assertNotIn("secret", message)
+        self.assertEqual(api.calls, 2)
+
     def test_keyboard_and_chat_errors_are_classified(self):
         self.assertEqual(bot.classify_error('Bad Request: invalid reply_markup'), 'keyboard')
         self.assertEqual(bot.classify_error('Bad Request: chat not found'), 'chat')
