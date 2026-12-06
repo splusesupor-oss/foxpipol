@@ -103,6 +103,46 @@ class BotTests(unittest.TestCase):
                 bot.Api("sensitive-token").call("getMe")
         self.assertNotIn("sensitive-token", str(ctx.exception))
 
+class ApiDiagnosticsTests(unittest.TestCase):
+    def test_network_errors_are_specific_and_secret_free(self):
+        import socket
+        import urllib.error
+        errors = [
+            (urllib.error.URLError(socket.gaierror('secret')), 'DNS'),
+            (urllib.error.URLError(TimeoutError('secret')), 'زمان‌بر'),
+        ]
+        for err, expected in errors:
+            with patch('urllib.request.urlopen', side_effect=err):
+                with self.assertRaises(bot.ApiError) as result:
+                    bot.Api('secret').call('getUpdates')
+            self.assertIn('getUpdates', str(result.exception))
+            self.assertIn(expected, str(result.exception))
+            self.assertNotIn('secret', str(result.exception))
+
+    def test_http_conflict_is_actionable_without_url(self):
+        import urllib.error
+        err = urllib.error.HTTPError('https://host/secret/getUpdates', 409, 'secret', {}, None)
+        with patch('urllib.request.urlopen', side_effect=err):
+            with self.assertRaises(bot.ApiError) as result:
+                bot.Api('secret').call('getUpdates')
+        self.assertIn('409', str(result.exception))
+        self.assertIn('هم‌زمان', str(result.exception))
+        self.assertNotIn('secret', str(result.exception))
+
+    def test_api_response_error_and_retry_limit(self):
+        from io import BytesIO
+        from unittest.mock import MagicMock
+        body = BytesIO(b'{"ok":false,"error_code":429,"description":"secret","parameters":{"retry_after":5000}}')
+        cm = MagicMock()
+        cm.__enter__.return_value = body
+        with patch('urllib.request.urlopen', return_value=cm):
+            with self.assertRaises(bot.ApiError) as result:
+                bot.Api('secret').call('sendMessage')
+        self.assertIn('429', str(result.exception))
+        self.assertIn('sendMessage', str(result.exception))
+        self.assertEqual(result.exception.retry_after, 300)
+        self.assertNotIn('secret', str(result.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

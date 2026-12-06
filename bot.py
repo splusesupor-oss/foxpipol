@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import sqlite3
 import sys
 import time
@@ -49,7 +51,48 @@ def styled(text):
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, *, retry_after=5):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def api_failure(method, code=None, *, retry_after=5):
+    """Build diagnostics without printing the token-bearing URL or server text."""
+    hints = {
+        400: "درخواست یا قالب پیام پذیرفته نشد",
+        401: "توکن نامعتبر یا باطل است",
+        403: "دسترسی این درخواست مجاز نیست",
+        404: "مسیر API پیدا نشد یا توکن معتبر نیست",
+        409: "تداخل دریافت پیام؛ اجرای هم‌زمان ربات یا وب‌هوک را بررسی کنید",
+        429: "محدودیت تعداد درخواست؛ کمی صبر کنید",
+    }
+    if code in hints:
+        text = hints[code]
+    elif isinstance(code, int) and 500 <= code <= 599:
+        text = "خطای موقت سرور سروش‌پلاس"
+    else:
+        text = "درخواست API ناموفق بود"
+    status = f"؛ کد {code}" if isinstance(code, int) and not isinstance(code, bool) else ""
+    try:
+        delay = max(1, min(int(retry_after), 300))
+    except (TypeError, ValueError, OverflowError):
+        delay = 5
+    return ApiError(f"خطا در {method}: {text}{status}.", retry_after=delay)
+
+
+def network_failure(method, error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, ssl.SSLError):
+        message = "خطای اتصال امن (SSL)؛ گواهی‌های Termux و ساعت گوشی را بررسی کنید"
+    elif isinstance(reason, socket.gaierror):
+        message = "آدرس سرور پیدا نشد؛ اینترنت یا DNS را بررسی کنید"
+    elif isinstance(reason, (TimeoutError, socket.timeout)):
+        message = "اتصال به سرور زمان‌بر شد؛ اینترنت و دسترسی به سروش‌پلاس را بررسی کنید"
+    elif isinstance(reason, ConnectionRefusedError):
+        message = "اتصال به سرور رد شد؛ شبکه یا دسترسی به سروش‌پلاس را بررسی کنید"
+    else:
+        message = "اتصال شبکه برقرار نشد؛ اینترنت یا دسترسی به سروش‌پلاس را بررسی کنید"
+    return ApiError(f"خطا در {method}: {message}.")
 
 
 class Api:
@@ -63,11 +106,21 @@ class Api:
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.load(response)
-        except (OSError, ValueError, urllib.error.URLError):
-            # Do not expose the URL: the bot token is part of the API path.
-            raise ApiError("ارتباط با API سروش‌پلاس برقرار نشد.") from None
-        if not isinstance(data, dict) or data.get("ok") is not True:
-            raise ApiError("درخواست API سروش‌پلاس ناموفق بود.")
+        except urllib.error.HTTPError as error:
+            # The response body and URL may contain sensitive information.
+            retry_after = error.headers.get("Retry-After", 5) if error.headers else 5
+            raise api_failure(method, error.code, retry_after=retry_after) from None
+        except (urllib.error.URLError, OSError) as error:
+            raise network_failure(method, error) from None
+        except (ValueError, UnicodeError):
+            raise ApiError(f"خطا در {method}: پاسخ سرور JSON معتبر نیست.") from None
+        if not isinstance(data, dict):
+            raise ApiError(f"خطا در {method}: پاسخ سرور نامعتبر است.")
+        if data.get("ok") is not True:
+            params = data.get("parameters")
+            retry_after = params.get("retry_after", 5) if isinstance(params, dict) else 5
+            code = data.get("error_code")
+            raise api_failure(method, code if type(code) is int else None, retry_after=retry_after)
         return data.get("result")
 
     def send(self, chat_id, text, rows=MAIN):
@@ -285,9 +338,15 @@ def run():
     except ApiError as error:
         print(str(error), file=sys.stderr)
         return 1
-    store = Store(ROOT / "bot.sqlite3")
+    try:
+        store = Store(ROOT / "bot.sqlite3")
+    except (OSError, sqlite3.Error):
+        print("خطای ذخیره‌سازی: فضای خالی و مجوز پوشه ربات را بررسی کنید.", file=sys.stderr)
+        return 1
     bot = Bot(api, store, owner, os.environ.get("OWNER_USERNAME", "osine1"), os.environ.get("SUPPORT_USERNAME", "Aifox_bot"))
     print("ربات آماده است. برای توقف Ctrl+C بزنید.", flush=True)
+    last_error = None
+    last_error_at = 0.0
     while True:
         try:
             payload = {"timeout": 25, "allowed_updates": ["message"]}
@@ -296,7 +355,7 @@ def run():
                 payload["offset"] = offset
             updates = api.call("getUpdates", payload, timeout=35)
             if not isinstance(updates, list):
-                raise ApiError("پاسخ دریافت پیام نامعتبر است.")
+                raise ApiError("خطا در getUpdates: فهرست پیام‌ها نامعتبر است.")
             for update in updates:
                 update_id = update.get("update_id")
                 if not isinstance(update_id, int):
@@ -306,13 +365,28 @@ def run():
                 bot.handle(update)
                 store.set_offset(update_id + 1)
                 offset = update_id + 1
+            if last_error is not None:
+                print("ارتباط و پردازش دوباره برقرار شد.", flush=True)
+                last_error = None
         except KeyboardInterrupt:
             print("ربات متوقف شد.")
             return 0
-        except (ApiError, sqlite3.Error):
-            # Brief, fixed text: never print request URLs or private message contents.
-            print("خطا در ارتباط یا ذخیره‌سازی؛ تلاش مجدد...", file=sys.stderr, flush=True)
-            time.sleep(5)
+        except (ApiError, sqlite3.Error) as error:
+            if isinstance(error, ApiError):
+                message = str(error)
+                delay = error.retry_after
+            else:
+                message = "خطای ذخیره‌سازی: فضای خالی و مجوز پوشه ربات را بررسی کنید."
+                delay = 5
+            now = time.monotonic()
+            if message != last_error or now - last_error_at >= 120:
+                print(message + " تلاش مجدد...", file=sys.stderr, flush=True)
+                last_error, last_error_at = message, now
+            try:
+                time.sleep(delay)
+            except KeyboardInterrupt:
+                print("ربات متوقف شد.")
+                return 0
 
 
 if __name__ == "__main__":
