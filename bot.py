@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Soroush Plus Bot API shop shell, with locally managed discount codes."""
+from __future__ import annotations
+
+import fcntl
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent
+API_BASE = "https://api.splus.ir/bot"
+MAIN = [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"]]
+ADMIN = [["ساخت کد تخفیف", "لیست کدهای تخفیف"], ["غیرفعال‌سازی کد", "منوی اصلی"]]
+CANCEL = "انصراف"
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+CODE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def load_env(path=ROOT / ".env"):
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if value[:1] == value[-1:] and value[:1] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def keypad(rows):
+    return {"keyboard": [[{"text": item} for item in row] for row in rows],
+            "resize_keyboard": True, "one_time_keyboard": False}
+
+
+def styled(text):
+    """Documented HTML formatting; escape all content before adding tags."""
+    return "<blockquote><b>" + html.escape(str(text), quote=False) + "</b></blockquote>"
+
+
+class ApiError(Exception):
+    pass
+
+
+class Api:
+    def __init__(self, token):
+        self._base = API_BASE + token + "/"
+
+    def call(self, method, payload=None, *, timeout=40):
+        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(self._base + method, data=body,
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.load(response)
+        except (OSError, ValueError, urllib.error.URLError):
+            # Do not expose the URL: the bot token is part of the API path.
+            raise ApiError("ارتباط با API سروش‌پلاس برقرار نشد.") from None
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise ApiError("درخواست API سروش‌پلاس ناموفق بود.")
+        return data.get("result")
+
+    def send(self, chat_id, text, rows=MAIN):
+        return self.call("sendMessage", {"chat_id": chat_id, "text": styled(text),
+                                        "parse_mode": "HTML", "reply_markup": keypad(rows)})
+
+
+class Store:
+    def __init__(self, path):
+        # Private files even on shared Android storage, where supported.
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        self.db = sqlite3.connect(str(path))
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, state TEXT, discount_code TEXT);
+            CREATE TABLE IF NOT EXISTS discounts (
+                code TEXT PRIMARY KEY, kind TEXT NOT NULL, value INTEGER NOT NULL,
+                max_uses INTEGER, uses INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1
+            );
+        """)
+        self.db.commit()
+
+    def offset(self):
+        row = self.db.execute("SELECT value FROM settings WHERE key='offset'").fetchone()
+        stamp = self.db.execute("SELECT value FROM settings WHERE key='offset_saved_at'").fetchone()
+        # The API may randomize update IDs after a week without updates.
+        if row and stamp and time.time() - float(stamp[0]) < 6 * 86400:
+            return int(row[0])
+        return None
+
+    def set_offset(self, value):
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES ('offset', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(value),))
+            self.db.execute("INSERT INTO settings VALUES ('offset_saved_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(time.time()),))
+
+    def user(self, uid):
+        row = self.db.execute("SELECT state, discount_code FROM users WHERE user_id=?", (uid,)).fetchone()
+        return row if row else (None, None)
+
+    def state(self, uid, state):
+        with self.db:
+            self.db.execute("INSERT INTO users (user_id,state) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state", (uid, state))
+
+    def save_code(self, uid, code):
+        with self.db:
+            self.db.execute("INSERT INTO users (user_id,state,discount_code) VALUES (?,NULL,?) ON CONFLICT(user_id) DO UPDATE SET state=NULL,discount_code=excluded.discount_code", (uid, code))
+
+    def code(self, code):
+        return self.db.execute("SELECT kind,value,max_uses,uses,active FROM discounts WHERE code=?", (code,)).fetchone()
+
+    def add(self, code, kind, value, max_uses):
+        with self.db:
+            try:
+                self.db.execute("INSERT INTO discounts(code,kind,value,max_uses) VALUES (?,?,?,?)", (code,kind,value,max_uses))
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def disable(self, code):
+        with self.db:
+            cur = self.db.execute("UPDATE discounts SET active=0 WHERE code=? AND active=1", (code,))
+            return bool(cur.rowcount)
+
+    def list_codes(self):
+        return self.db.execute("SELECT code,kind,value,max_uses,uses,active FROM discounts ORDER BY code LIMIT 30").fetchall()
+
+
+def normalize_code(raw):
+    code = raw.strip().translate(DIGITS).upper()
+    return code if CODE.fullmatch(code) else None
+
+
+def parse_discount(raw):
+    parts = raw.translate(DIGITS).split()
+    if len(parts) != 4:
+        raise ValueError
+    code = normalize_code(parts[0])
+    kind = {"درصد": "percent", "مبلغ": "fixed"}.get(parts[1])
+    value_text, limit_text = parts[2:]
+    if not code or not kind or not value_text.isascii() or not value_text.isdigit():
+        raise ValueError
+    value = int(value_text)
+    if value < 1 or value > 1_000_000_000 or (kind == "percent" and value > 100):
+        raise ValueError
+    if limit_text == "نامحدود":
+        limit = None
+    elif limit_text.isascii() and limit_text.isdigit() and 1 <= int(limit_text) <= 1_000_000:
+        limit = int(limit_text)
+    else:
+        raise ValueError
+    return code, kind, value, limit
+
+
+def describe_code(code, record):
+    kind, value, limit, uses, active = record
+    amount = f"{value} درصد" if kind == "percent" else f"{value:,} تومان"
+    count = "نامحدود" if limit is None else str(limit)
+    status = "فعال" if active and (limit is None or uses < limit) else "غیرفعال یا تمام‌شده"
+    return f"{code} | {amount} | استفاده: {uses} از {count} | {status}"
+
+
+class Bot:
+    def __init__(self, api, store, owner_id, owner_username, support_username):
+        self.api, self.store, self.owner_id = api, store, owner_id
+        self.owner_username = owner_username.lstrip("@")
+        self.support_username = support_username.lstrip("@")
+
+    def handle(self, update):
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return
+        chat, sender = message.get("chat") or {}, message.get("from") or {}
+        uid, chat_id = sender.get("id"), chat.get("id")
+        if chat.get("type") != "private" or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0 or chat_id != uid:
+            return
+        text = message.get("text")
+        if not isinstance(text, str):
+            self.api.send(chat_id, "لطفاً از دکمه‌ها استفاده کنید یا متن بفرستید.")
+            return
+        text = text.strip()
+        state, _ = self.store.user(uid)
+        is_owner = uid == self.owner_id
+        if text in ("/start", "منوی اصلی", "منو"):
+            self.store.state(uid, None)
+            self.api.send(chat_id, "به ربات خرید خوش آمدید. یکی از گزینه‌ها را انتخاب کنید.")
+        elif text == "/admin":
+            if not is_owner:
+                self.api.send(chat_id, "این بخش فقط برای مالک ربات است.")
+                return
+            self.store.state(uid, None)
+            self.api.send(chat_id, "پنل مالک: مدیریت کدهای تخفیف", ADMIN)
+        elif text == CANCEL:
+            self.store.state(uid, None)
+            self.api.send(chat_id, "عملیات لغو شد.", ADMIN if is_owner and state in ("add", "disable") else MAIN)
+        elif is_owner and text == "ساخت کد تخفیف":
+            self.store.state(uid, "add")
+            self.api.send(chat_id, "کد، نوع تخفیف، مقدار و سقف استفاده را با فاصله بفرستید.\nنوع: درصد یا مبلغ (تومان)\nسقف: عدد یا نامحدود\nنمونه قالب: CODE درصد 10 100\nبرای لغو: انصراف", ADMIN)
+        elif is_owner and text == "لیست کدهای تخفیف":
+            self.store.state(uid, None)
+            rows = self.store.list_codes()
+            output = "کدهای تخفیف:\n" + "\n".join(describe_code(row[0], row[1:]) for row in rows) if rows else "هنوز کد تخفیفی ساخته نشده است."
+            self.api.send(chat_id, output, ADMIN)
+        elif is_owner and text == "غیرفعال‌سازی کد":
+            self.store.state(uid, "disable")
+            self.api.send(chat_id, "کد تخفیف موردنظر را بفرستید. برای لغو بنویسید: انصراف", ADMIN)
+        elif text == "خرید ربات":
+            self.store.state(uid, None)
+            self.api.send(chat_id, "خرید فعلاً فعال نیست؛ پلن و روش پرداخت هنوز تنظیم نشده است.")
+        elif text == "کد تخفیف":
+            self.store.state(uid, "discount")
+            self.api.send(chat_id, "کد تخفیف را ارسال کنید. برای لغو بنویسید: انصراف")
+        elif text == "پشتیبانی":
+            self.store.state(uid, None)
+            self.api.send(chat_id, f"پشتیبانی: @{self.support_username}")
+        elif text == "ارتباط با سازنده":
+            self.store.state(uid, None)
+            self.api.send(chat_id, f"ارتباط با سازنده: @{self.owner_username}")
+        elif state == "add" and is_owner:
+            try:
+                code, kind, value, limit = parse_discount(text)
+            except ValueError:
+                self.api.send(chat_id, "ورودی معتبر نیست. قالب: CODE درصد 10 100 یا CODE مبلغ 5000 نامحدود", ADMIN)
+                return
+            if not self.store.add(code, kind, value, limit):
+                self.api.send(chat_id, "این کد قبلاً وجود داشته است؛ کد دیگری انتخاب کنید.", ADMIN)
+                return
+            self.store.state(uid, None)
+            self.api.send(chat_id, "کد تخفیف ثبت شد. تا فعال‌شدن خرید و پرداخت، قابل استفاده در سفارش نیست.", ADMIN)
+        elif state == "disable" and is_owner:
+            code = normalize_code(text)
+            if not code or not self.store.disable(code):
+                self.api.send(chat_id, "کد فعال پیدا نشد؛ کد دیگری بفرستید یا انصراف را بزنید.", ADMIN)
+                return
+            self.store.state(uid, None)
+            self.api.send(chat_id, "کد تخفیف غیرفعال شد.", ADMIN)
+        elif state == "discount":
+            code = normalize_code(text)
+            record = self.store.code(code) if code else None
+            if not record or not record[4] or (record[2] is not None and record[3] >= record[2]):
+                self.api.send(chat_id, "کد معتبر یا فعال نیست؛ دوباره تلاش کنید یا انصراف را بزنید.")
+                return
+            self.store.save_code(uid, code)
+            self.api.send(chat_id, "کد ثبت شد. خرید و پرداخت هنوز فعال نیست و تخفیف فعلاً به سفارشی اعمال نشده است.")
+        else:
+            self.api.send(chat_id, "یکی از گزینه‌های منو را انتخاب کنید.")
+
+
+def run():
+    load_env()
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        print("توکن را در فایل خصوصی .env تنظیم کنید.", file=sys.stderr)
+        return 1
+    try:
+        owner = int(os.environ.get("OWNER_ID", "71465693"))
+        if owner <= 0:
+            raise ValueError
+    except ValueError:
+        print("شناسه مالک معتبر نیست.", file=sys.stderr)
+        return 1
+    lock = (ROOT / ".bot.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("ربات از قبل در حال اجراست.", file=sys.stderr)
+        return 1
+    api = Api(token)
+    try:
+        api.call("getMe")
+        info = api.call("getWebhookInfo")
+        if isinstance(info, dict) and info.get("url"):
+            print("وب‌هوک فعال است؛ برای استفاده از polling ابتدا آن را با رضایت خود حذف کنید.", file=sys.stderr)
+            return 1
+    except ApiError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    store = Store(ROOT / "bot.sqlite3")
+    bot = Bot(api, store, owner, os.environ.get("OWNER_USERNAME", "osine1"), os.environ.get("SUPPORT_USERNAME", "Aifox_bot"))
+    print("ربات آماده است. برای توقف Ctrl+C بزنید.", flush=True)
+    while True:
+        try:
+            payload = {"timeout": 25, "allowed_updates": ["message"]}
+            offset = store.offset()
+            if offset is not None:
+                payload["offset"] = offset
+            updates = api.call("getUpdates", payload, timeout=35)
+            if not isinstance(updates, list):
+                raise ApiError("پاسخ دریافت پیام نامعتبر است.")
+            for update in updates:
+                update_id = update.get("update_id")
+                if not isinstance(update_id, int):
+                    continue
+                if offset is not None and update_id < offset:
+                    continue
+                bot.handle(update)
+                store.set_offset(update_id + 1)
+                offset = update_id + 1
+        except KeyboardInterrupt:
+            print("ربات متوقف شد.")
+            return 0
+        except (ApiError, sqlite3.Error):
+            # Brief, fixed text: never print request URLs or private message contents.
+            print("خطا در ارتباط یا ذخیره‌سازی؛ تلاش مجدد...", file=sys.stderr, flush=True)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

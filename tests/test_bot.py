@@ -1,0 +1,108 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import bot
+
+
+class FakeApi:
+    def __init__(self):
+        self.sent = []
+    def send(self, chat_id, text, rows=bot.MAIN):
+        self.sent.append((chat_id, text, rows))
+
+
+def event(uid, text, *, chat_type="private", chat_id=None):
+    return {"message": {"chat": {"id": uid if chat_id is None else chat_id, "type": chat_type},
+                        "from": {"id": uid}, "text": text}}
+
+
+class BotTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = bot.Store(Path(self.temp.name) / "test.sqlite3")
+        self.api = FakeApi()
+        self.app = bot.Bot(self.api, self.store, 71465693, "osine1", "Aifox_bot")
+        self.owner = 71465693
+        self.user = 12345
+
+    def tearDown(self):
+        self.store.db.close()
+        self.temp.cleanup()
+
+    def test_menu_layout_and_contacts(self):
+        self.app.handle(event(self.user, "/start"))
+        self.assertEqual(self.api.sent[-1][2], [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"]])
+        self.app.handle(event(self.user, "پشتیبانی"))
+        self.assertIn("@Aifox_bot", self.api.sent[-1][1])
+        self.app.handle(event(self.user, "ارتباط با سازنده"))
+        self.assertIn("@osine1", self.api.sent[-1][1])
+        self.app.handle(event(self.user, "خرید ربات"))
+        self.assertIn("فعال نیست", self.api.sent[-1][1])
+
+    def test_format_and_escaping(self):
+        self.assertEqual(bot.styled('سلام <test> & "x"'), '<blockquote><b>سلام &lt;test&gt; &amp; "x"</b></blockquote>')
+        class API(bot.Api):
+            def call(self, method, payload=None, **kwargs):
+                self.data = method, payload
+        api = API("unused")
+        api.send(12, "hello")
+        self.assertEqual(api.data[0], "sendMessage")
+        self.assertEqual(api.data[1]["parse_mode"], "HTML")
+        self.assertEqual(len(api.data[1]["reply_markup"]["keyboard"]), 2)
+
+    def test_permission_discount_lifecycle_and_restart(self):
+        self.app.handle(event(self.user, "/admin"))
+        self.assertIn("فقط برای مالک", self.api.sent[-1][1])
+        self.app.handle(event(self.user, "ساخت کد تخفیف"))
+        self.app.handle(event(self.user, "ABC درصد ۲۰ ۳"))
+        self.assertIsNone(self.store.code("ABC"))
+        self.app.handle(event(self.owner, "/admin"))
+        self.assertEqual(self.api.sent[-1][2], bot.ADMIN)
+        self.app.handle(event(self.owner, "ساخت کد تخفیف"))
+        self.app.handle(event(self.owner, "ABC درصد ۲۰ ۳"))
+        self.assertEqual(self.store.code("ABC"), ("percent", 20, 3, 0, 1))
+        self.app.handle(event(self.user, "کد تخفیف"))
+        self.app.handle(event(self.user, "abc"))
+        self.assertEqual(self.store.user(self.user), (None, "ABC"))
+        self.assertEqual(self.store.code("ABC")[3], 0)
+        self.assertIn("فعلاً به سفارشی اعمال نشده", self.api.sent[-1][1])
+        self.app.handle(event(self.owner, "غیرفعال‌سازی کد"))
+        self.app.handle(event(self.owner, "abc"))
+        self.app.handle(event(self.user, "کد تخفیف"))
+        self.app.handle(event(self.user, "abc"))
+        self.assertIn("معتبر یا فعال نیست", self.api.sent[-1][1])
+        self.store.set_offset(104)
+        path = self.store.db.execute("PRAGMA database_list").fetchone()[2]
+        self.store.db.close()
+        self.store = bot.Store(path)
+        self.assertEqual(self.store.offset(), 104)
+        self.assertEqual(self.store.code("ABC")[4], 0)
+
+    def test_discount_validation(self):
+        self.assertEqual(bot.parse_discount("OFF مبلغ ۵۰۰۰ نامحدود"), ("OFF", "fixed", 5000, None))
+        for raw in ("X درصد 101 3", "X درصد 0 3", "X مبلغ -1 2", "X مبلغ 4 0", "bad! درصد 5 2", "X درصد 5"):
+            with self.assertRaises(ValueError):
+                bot.parse_discount(raw)
+
+    def test_non_private_and_sender_mismatch_ignored(self):
+        self.app.handle(event(self.owner, "/admin", chat_type="group"))
+        self.app.handle(event(self.owner, "/admin", chat_id=self.user))
+        self.assertEqual(self.api.sent, [])
+
+    def test_offset_reset_after_prolonged_inactivity(self):
+        with patch("bot.time.time", return_value=1000):
+            self.store.set_offset(500)
+        with patch("bot.time.time", return_value=1000 + 6 * 86400):
+            self.assertIsNone(self.store.offset())
+
+    def test_api_failure_does_not_leak_token(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("sensitive-token")):
+            with self.assertRaises(bot.ApiError) as ctx:
+                bot.Api("sensitive-token").call("getMe")
+        self.assertNotIn("sensitive-token", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
