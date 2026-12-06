@@ -219,6 +219,21 @@ class FormatFallbackTests(unittest.TestCase):
         self.assertNotIn("secret", message)
         self.assertEqual(api.calls, 2)
 
+    def test_edit_photo_caption_and_not_modified_retry(self):
+        class EditApi(bot.Api):
+            def __init__(self): self.calls=[]
+            def call(self, method, payload=None, **kwargs):
+                self.calls.append((method,payload))
+                raise bot.api_failure(method, 400, description='Bad Request: message is not modified')
+        api=EditApi()
+        keys={"inline_keyboard": [[{"text": "تأیید شده", "callback_data": "shop:status:1"}]]}
+        self.assertTrue(api.edit_picture_caption(5,7,'وضعیت: تأیید شده',keys))
+        method,payload=api.calls[0]
+        self.assertEqual(method,'editMessageCaption')
+        self.assertEqual(payload['message_id'],7)
+        self.assertEqual(payload['reply_markup'],keys)
+        self.assertIn('<b>',payload['caption'])
+
     def test_keyboard_and_chat_errors_are_classified(self):
         self.assertEqual(bot.classify_error('Bad Request: invalid reply_markup'), 'keyboard')
         self.assertEqual(bot.classify_error('Bad Request: chat not found'), 'chat')

@@ -9,7 +9,7 @@ from shop import CODE, PLANS, group_link, phone_number
 
 class MockApi:
     def __init__(self):
-        self.sent=[]; self.calls=[]; self.next_id=100; self.fail_owner=False
+        self.sent=[]; self.calls=[]; self.next_id=100; self.fail_owner=False; self.fail_edit=False
     def send(self, chat_id, text, *args):
         self.sent.append(('text',chat_id,text,None)); self.next_id+=1
         return {'message_id':self.next_id}
@@ -18,6 +18,10 @@ class MockApi:
         return {'message_id':self.next_id}
     def edit_inline(self, chat_id, mid, text, markup):
         self.sent.append(('edit',chat_id,text,markup)); return {'message_id':mid}
+    def edit_picture_caption(self, chat_id, mid, text, markup):
+        if self.fail_edit: raise RuntimeError('offline')
+        self.sent.append(('edit_photo',chat_id,text,(mid,markup)))
+        return {'message_id':mid}
     def send_picture(self, chat_id, text, markup, **kwargs):
         if self.fail_owner and chat_id==999: raise RuntimeError('offline')
         self.sent.append(('photo',chat_id,text,(markup,kwargs))); self.next_id+=1
@@ -141,6 +145,41 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.bot.shop.coupon_available(222,'buyer'))
         self.message(111,'خرید ربات',username='buyer')
         self.assertEqual(self.bot.shop.draft(111)['payment_message'],before['payment_message'])
+
+    def test_owner_status_updates_caption_and_buttons_for_both_decisions(self):
+        for action, label in [('approve', 'تأیید شده'), ('reject', 'رد شده')]:
+            with self.subTest(action=action):
+                uid = 111 if action == 'approve' else 112
+                pm=self.prepare(uid, 'buyer' + str(uid)); self.receipt(uid,pm,8)
+                order_id=self.store.db.execute('SELECT MAX(id) FROM shop_orders').fetchone()[0]
+                self.bot.shop.flush()
+                mid=self.api.next_id
+                self.cb(999,mid,f'shop:{action}:{order_id}')
+                self.bot.shop.flush()
+                edit=[x for x in self.api.sent if x[0]=='edit_photo' and x[3][0]==mid][-1]
+                self.assertIn('وضعیت: '+label, edit[2])
+                buttons=edit[3][1]['inline_keyboard']
+                self.assertIn(label,buttons[0][0]['text'])
+                self.assertEqual(buttons[0][0]['callback_data'],f'shop:status:{order_id}')
+                self.assertEqual(len(buttons[1]),2)
+                self.cb(999,mid,f'shop:status:{order_id}')
+                self.assertIn(label,self.api.calls[-1][1]['text'])
+                self.cb(999,mid,f'shop:reject:{order_id}')
+                self.bot.shop.flush()
+                self.assertEqual(self.bot.shop.order(order_id)['status'],'approved' if action=='approve' else 'rejected')
+
+    def test_edit_retry_survives_restart_and_user_notification(self):
+        pm=self.prepare(); self.receipt(111,pm,8); self.bot.shop.flush()
+        self.api.fail_edit=True
+        self.cb(999,777,'shop:approve:1'); self.bot.shop.flush()
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],1)
+        self.assertEqual(self.bot.shop.order(1)['status_sent'],1)
+        self.store.db.close()
+        self.store=Store(Path(self.temp.name)/'db.sqlite3')
+        self.bot=Bot(self.api,self.store,999,'owner','support')
+        self.api.fail_edit=False; self.bot.shop.flush()
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],0)
+        self.assertTrue(any(x[0]=='edit_photo' and x[3][0]==777 and 'تأیید شده' in x[2] for x in self.api.sent))
 
     def test_validation(self):
         self.assertIsNone(group_link('https://splus.ir.evil.com/x'))

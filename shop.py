@@ -86,6 +86,10 @@ class Shop:
             days INTEGER, price INTEGER, plan_message INTEGER, payment_message INTEGER
           );
           CREATE TABLE IF NOT EXISTS shop_tracking (user_id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS shop_owner_edits (
+            order_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+            PRIMARY KEY(order_id, message_id)
+          );
           CREATE TABLE IF NOT EXISTS shop_reservations (
             user_id INTEGER PRIMARY KEY, username TEXT COLLATE NOCASE UNIQUE
           );
@@ -248,17 +252,31 @@ class Shop:
         self.api.send_inline(order['user_id'],msg,inline([[('کپی کد پیگیری', f"shop:copy:tracking:{order['id']}")]]))
         with self.db: self.db.execute("UPDATE shop_orders SET customer_sent=1 WHERE id=?",(order['id'],))
 
-    def send_owner_order(self, order):
+    def owner_view(self, order):
         date = datetime.fromtimestamp(order['created_at'],timezone(timedelta(hours=3,minutes=30))).strftime('%Y-%m-%d %H:%M')
+        status_label = {'pending': 'در انتظار تأیید', 'approved': 'تأیید شده', 'rejected': 'رد شده'}[order['status']]
         msg = (f"سفارش شماره #{order['id']}\nنوع پرداخت: کارت به کارت\n"
                f"مبلغ: {amount(order['amount'])}\nتعداد روز: {order['days']}\n"
                f"لینک گروه: {order['group_link']}\nیوزنیم / شماره تلفن: {order['contact']}\n"
-               f"تاریخ ثبت: {date} (تهران)\nکد پیگیری: {order['tracking']}\nوضعیت: در انتظار تأیید")
+               f"تاریخ ثبت: {date} (تهران)\nکد پیگیری: {order['tracking']}\nوضعیت: {status_label}")
         oid = order['id']
-        keys = inline([[('تأیید سفارش',f'shop:approve:{oid}'),('رد سفارش',f'shop:reject:{oid}')],
-                       [('کپی شماره / یوزنیم',f'shop:copy:contact:{oid}'),('کپی لینک گروه',f'shop:copy:group:{oid}')]])
+        if order['status'] == 'pending':
+            first_row = [('تأیید سفارش', f'shop:approve:{oid}'), ('رد سفارش', f'shop:reject:{oid}')]
+        else:
+            first_row = [(('✅ تأیید شده' if order['status'] == 'approved' else '❌ رد شده'), f'shop:status:{oid}')]
+        keys = inline([first_row, [('کپی شماره / یوزنیم',f'shop:copy:contact:{oid}'),('کپی لینک گروه',f'shop:copy:group:{oid}')]])
+        return msg, keys
+
+    def send_owner_order(self, order):
+        msg, keys = self.owner_view(order)
         self.api.send_picture(self.owner_id,msg,keys,photo_id=order['receipt_file_id'])
-        with self.db: self.db.execute("UPDATE shop_orders SET owner_sent=1 WHERE id=?",(oid,))
+        with self.db: self.db.execute("UPDATE shop_orders SET owner_sent=1 WHERE id=?",(order['id'],))
+
+    def update_owner_message(self, order, mid):
+        msg, keys = self.owner_view(order)
+        self.api.edit_picture_caption(self.owner_id, mid, msg, keys)
+        with self.db:
+            self.db.execute("DELETE FROM shop_owner_edits WHERE order_id=? AND message_id=?", (order['id'], mid))
 
     def send_status(self, order):
         msg = ("سفارش شما تایید شده حداقل تا 5 دقیقه دیگر به شما پیام میدیم"
@@ -284,6 +302,16 @@ class Shop:
                     task(order)
                 except Exception:
                     errors = True
+        edits = self.db.execute("SELECT order_id,message_id FROM shop_owner_edits ORDER BY order_id LIMIT 20").fetchall()
+        for oid, mid in edits:
+            try:
+                order = self.order(oid)
+                if order:
+                    self.update_owner_message(order, mid)
+                else:
+                    with self.db: self.db.execute("DELETE FROM shop_owner_edits WHERE order_id=? AND message_id=?", (oid, mid))
+            except Exception:
+                errors = True
         if errors and time.monotonic() - self.last_outbox_error >= 120:
             self.last_outbox_error = time.monotonic()
             print("ارسال سفارش به کاربر یا مالک ناموفق بود؛ پیام در صف می‌ماند. مالک باید ربات را /start کند.",flush=True)
@@ -381,15 +409,25 @@ class Shop:
             allowed=order and ((kind=='tracking' and uid==order['user_id']) or (kind in ('contact','group') and uid==self.owner_id))
             if not allowed: answer('دسترسی مجاز نیست.'); return True
             answer(); self.api.send(uid,{'tracking':order['tracking'],'contact':order['contact'],'group':order['group_link']}[kind]); return True
+        if data.startswith('shop:status:'):
+            parts = data.split(':')
+            if uid != self.owner_id or len(parts) != 3 or not parts[2].isdigit():
+                answer('دسترسی مجاز نیست.'); return True
+            order = self.order(int(parts[2]))
+            label = {'pending': 'در انتظار تأیید', 'approved': 'تأیید شده', 'rejected': 'رد شده'}.get(order['status']) if order else None
+            answer('وضعیت سفارش: ' + label if label else 'سفارش پیدا نشد.'); return True
         if data.startswith('shop:approve:') or data.startswith('shop:reject:'):
             part=data.split(':')
             if uid!=self.owner_id or len(part)!=3 or not part[2].isdigit(): answer('دسترسی مجاز نیست.'); return True
             order=self.order(int(part[2]))
-            if not order or order['status']!='pending': answer('سفارش قبلاً بررسی شده است.'); return True
+            if not order: answer('سفارش پیدا نشد.'); return True
             new_status='approved' if part[1]=='approve' else 'rejected'
             with self.db:
                 changed=self.db.execute("UPDATE shop_orders SET status=?,status_sent=0 WHERE id=? AND status='pending'",(new_status,order['id'])).rowcount
-            answer('سفارش ثبت شد.' if changed else 'سفارش قبلاً بررسی شده است.')
+                self.db.execute("INSERT OR IGNORE INTO shop_owner_edits(order_id,message_id) VALUES (?,?)", (order['id'],mid))
+            actual = new_status if changed else order['status']
+            label = 'تأیید شده' if actual == 'approved' else 'رد شده'
+            answer('سفارش ' + label + ' است.')
             return True
         if data == 'shop:cancel':
             if not draft or mid not in (draft['plan_message'],draft['payment_message']): answer('درخواست معتبر نیست.'); return True

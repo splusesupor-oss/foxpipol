@@ -83,6 +83,8 @@ class ApiError(Exception):
 def classify_error(description):
     """Translate common server errors into fixed safe messages, not raw text."""
     desc = description.lower() if isinstance(description, str) else ""
+    if "message is not modified" in desc or "message not modified" in desc:
+        return "not_modified"
     if any(x in desc for x in ("can't parse entities", "cannot parse entities", "can't parse entity", "unsupported start tag", "unsupported tag", "unsupported parse_mode", "unsupported parse mode", "invalid parse_mode", "invalid parse mode")):
         return "format"
     if any(x in desc for x in ("reply_markup", "reply markup", "keyboard", "keypad")):
@@ -133,6 +135,7 @@ def api_failure(method, code=None, *, retry_after=5, description=None):
         "chat": "چت مقصد پیدا نشد یا شناسه آن نامعتبر است",
         "blocked": "کاربر ربات را مسدود کرده یا حساب غیرفعال است",
         "length": "متن پیام طولانی‌تر از حد مجاز است",
+        "not_modified": "پیام از قبل به‌روزرسانی شده است",
     }
     if code == 400 and category:
         text = specific[category]
@@ -272,6 +275,14 @@ class Api:
 
     def edit_inline(self, chat_id, message_id, text, markup):
         return self.formatted_request("editMessageText", {"chat_id": chat_id, "message_id": message_id, "reply_markup": markup}, "text", text)
+
+    def edit_picture_caption(self, chat_id, message_id, text, markup):
+        try:
+            return self.formatted_request("editMessageCaption", {"chat_id": chat_id, "message_id": message_id, "reply_markup": markup}, "caption", text)
+        except ApiError as error:
+            if error.code == 400 and error.category == "not_modified":
+                return True
+            raise
 
     def send_picture(self, chat_id, text, markup, *, photo_file=None, photo_id=None):
         payload = {"chat_id": chat_id, "reply_markup": markup}
