@@ -50,13 +50,38 @@ def styled(text):
     return "<blockquote><b>" + html.escape(str(text), quote=False) + "</b></blockquote>"
 
 
+def styled_markdown(text):
+    """Alternative documented MarkdownV2: quote and bold every line."""
+    special = re.compile(r"([_\*\[\]()~`>#+=|{}.!\\-])")
+    lines = str(text).split("\n")
+    return "\n".join(">*" + special.sub(r"\\\1", line or " ") + "*" for line in lines)
+
+
 class ApiError(Exception):
-    def __init__(self, message, *, retry_after=5):
+    def __init__(self, message, *, retry_after=5, code=None, category=None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.code = code
+        self.category = category
 
 
-def api_failure(method, code=None, *, retry_after=5):
+def classify_error(description):
+    """Translate common server errors into fixed safe messages, not raw text."""
+    desc = description.lower() if isinstance(description, str) else ""
+    if any(x in desc for x in ("can't parse entities", "cannot parse entities", "can't parse entity", "unsupported start tag", "unsupported tag", "unsupported parse_mode", "unsupported parse mode", "invalid parse_mode", "invalid parse mode")):
+        return "format"
+    if any(x in desc for x in ("reply_markup", "reply markup", "keyboard", "keypad")):
+        return "keyboard"
+    if any(x in desc for x in ("chat not found", "chat_id is invalid", "invalid chat id", "user not found")):
+        return "chat"
+    if any(x in desc for x in ("bot was blocked", "bot is blocked", "user is deactivated")):
+        return "blocked"
+    if any(x in desc for x in ("message is too long", "text is too long", "message_too_long")):
+        return "length"
+    return None
+
+
+def api_failure(method, code=None, *, retry_after=5, description=None):
     """Build diagnostics without printing the token-bearing URL or server text."""
     hints = {
         400: "درخواست یا قالب پیام پذیرفته نشد",
@@ -66,7 +91,17 @@ def api_failure(method, code=None, *, retry_after=5):
         409: "تداخل دریافت پیام؛ اجرای هم‌زمان ربات یا وب‌هوک را بررسی کنید",
         429: "محدودیت تعداد درخواست؛ کمی صبر کنید",
     }
-    if code in hints:
+    category = classify_error(description)
+    specific = {
+        "format": "سرور قالب متن را نپذیرفت",
+        "keyboard": "سرور کیبورد را نپذیرفت",
+        "chat": "چت مقصد پیدا نشد یا شناسه آن نامعتبر است",
+        "blocked": "کاربر ربات را مسدود کرده یا حساب غیرفعال است",
+        "length": "متن پیام طولانی‌تر از حد مجاز است",
+    }
+    if code == 400 and category:
+        text = specific[category]
+    elif code in hints:
         text = hints[code]
     elif isinstance(code, int) and 500 <= code <= 599:
         text = "خطای موقت سرور سروش‌پلاس"
@@ -77,7 +112,8 @@ def api_failure(method, code=None, *, retry_after=5):
         delay = max(1, min(int(retry_after), 300))
     except (TypeError, ValueError, OverflowError):
         delay = 5
-    return ApiError(f"خطا در {method}: {text}{status}.", retry_after=delay)
+    return ApiError(f"خطا در {method}: {text}{status}.", retry_after=delay,
+                    code=code, category=category)
 
 
 def network_failure(method, error):
@@ -107,9 +143,19 @@ class Api:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.load(response)
         except urllib.error.HTTPError as error:
-            # The response body and URL may contain sensitive information.
+            # Inspect a bounded JSON body but never print raw server content.
             retry_after = error.headers.get("Retry-After", 5) if error.headers else 5
-            raise api_failure(method, error.code, retry_after=retry_after) from None
+            description = None
+            try:
+                details = json.loads(error.read(65536))
+                if isinstance(details, dict):
+                    description = details.get("description")
+                    params = details.get("parameters")
+                    if isinstance(params, dict):
+                        retry_after = params.get("retry_after", retry_after)
+            except (OSError, ValueError, TypeError):
+                pass
+            raise api_failure(method, error.code, retry_after=retry_after, description=description) from None
         except (urllib.error.URLError, OSError) as error:
             raise network_failure(method, error) from None
         except (ValueError, UnicodeError):
@@ -120,12 +166,23 @@ class Api:
             params = data.get("parameters")
             retry_after = params.get("retry_after", 5) if isinstance(params, dict) else 5
             code = data.get("error_code")
-            raise api_failure(method, code if type(code) is int else None, retry_after=retry_after)
+            raise api_failure(method, code if type(code) is int else None,
+                              retry_after=retry_after, description=data.get("description"))
         return data.get("result")
 
     def send(self, chat_id, text, rows=MAIN):
-        return self.call("sendMessage", {"chat_id": chat_id, "text": styled(text),
-                                        "parse_mode": "HTML", "reply_markup": keypad(rows)})
+        payload = {"chat_id": chat_id, "text": styled(text), "parse_mode": "HTML",
+                   "reply_markup": keypad(rows)}
+        try:
+            return self.call("sendMessage", payload)
+        except ApiError as error:
+            # A 400 that explicitly identifies a parse error has not sent a
+            # message. Retry using the other documented rich-text syntax only.
+            if error.code != 400 or error.category != "format":
+                raise
+        payload["text"] = styled_markdown(text)
+        payload["parse_mode"] = "MarkdownV2"
+        return self.call("sendMessage", payload)
 
 
 class Store:

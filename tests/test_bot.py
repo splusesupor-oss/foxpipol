@@ -144,5 +144,53 @@ class ApiDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('secret', str(result.exception))
 
 
+class FormatFallbackTests(unittest.TestCase):
+    def test_markdownv2_escaping_and_lines(self):
+        self.assertEqual(bot.styled_markdown("سلام *خوب*\nA.B-C"),
+                         ">*سلام \\*خوب\\**\n>*A\\.B\\-C*")
+
+    def test_format_error_uses_documented_markdown_with_same_keyboard(self):
+        class FakeApi(bot.Api):
+            def __init__(self):
+                self.calls = []
+            def call(self, method, payload=None, **kwargs):
+                self.calls.append((method, dict(payload)))
+                if len(self.calls) == 1:
+                    raise bot.api_failure(method, 400, description="Bad Request: can't parse entities")
+                return {"message_id": 1}
+        api = FakeApi()
+        api.send(5, "سلام.\nخوبی؟")
+        self.assertEqual([c[1]["parse_mode"] for c in api.calls], ["HTML", "MarkdownV2"])
+        self.assertEqual(api.calls[1][1]["text"], ">*سلام\\.*\n>*خوبی؟*")
+        self.assertEqual(api.calls[0][1]["reply_markup"], api.calls[1][1]["reply_markup"])
+
+    def test_non_format_or_non_400_does_not_retry(self):
+        for code, desc in ((400, "chat not found"), (500, "can't parse entities"), (400, "unknown")):
+            class FailApi(bot.Api):
+                def __init__(self): self.calls = 0
+                def call(self, method, payload=None, **kwargs):
+                    self.calls += 1
+                    raise bot.api_failure(method, code, description=desc)
+            api = FailApi()
+            with self.assertRaises(bot.ApiError): api.send(1, "x")
+            self.assertEqual(api.calls, 1)
+
+    def test_http_json_description_classifies_without_leaking(self):
+        import urllib.error
+        from io import BytesIO
+        description = b'{"ok":false,"description":"Bad Request: unsupported start tag secret"}'
+        err = urllib.error.HTTPError('https://host/secret', 400, 'error', {}, BytesIO(description))
+        with patch('urllib.request.urlopen', side_effect=err):
+            with self.assertRaises(bot.ApiError) as result:
+                bot.Api('secret').call('sendMessage')
+        self.assertEqual(result.exception.category, 'format')
+        self.assertNotIn('secret', str(result.exception))
+
+    def test_keyboard_and_chat_errors_are_classified(self):
+        self.assertEqual(bot.classify_error('Bad Request: invalid reply_markup'), 'keyboard')
+        self.assertEqual(bot.classify_error('Bad Request: chat not found'), 'chat')
+        self.assertIsNone(bot.classify_error('Unknown failure'))
+
+
 if __name__ == "__main__":
     unittest.main()
