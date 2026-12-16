@@ -67,12 +67,12 @@ class WorkflowTests(unittest.TestCase):
         self.discount(111,pm)
         edit=self.api.sent[-2]
         self.assertEqual(edit[0],'edit')
-        for expected in ('30 روزه » 160,000','37 روزه » 190,000','40 روزه » 220,000','5 روزه » 30,000'):
+        for expected in ('30 روزه » 90,000','37 روزه » 160,000','40 روزه » 190,000','5 روزه » 20,000'):
             self.assertIn(expected,edit[2])
         self.assertEqual(len(edit[3]['inline_keyboard']),8)
         receipt=self.receipt(111,pm,30)
         order=self.bot.shop.order(1)
-        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,160000,CODE,'pending'))
+        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,90000,CODE,'pending'))
         self.assertRegex(order['tracking'],r'^\d{4}$')
         self.bot.shop.flush()
         customer=[a for a in self.api.sent if a[0]=='inline' and a[1]==111 and 'سفارش شما ثبت شد' in a[2]]
