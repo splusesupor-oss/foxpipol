@@ -52,7 +52,11 @@ class BotTests(unittest.TestCase):
         self.app.handle(event(self.user, "/start"))
         self.assertEqual(self.api.sent[-1][2], [["خرید ربات", "کد تخفیف"], ["پشتیبانی", "ارتباط با سازنده"], ["پیگیری سفارش"]])
         self.app.handle(event(self.user, "پشتیبانی"))
-        self.assertIn("@Aifox_bot", self.api.sent[-1][1])
+        self.assertEqual(
+            self.api.sent[-1][1],
+            "ربات پشتیبانی: @Aifox_bot\n"
+            "پشتیبانی مجموعه روباه : @support_fox",
+        )
         self.app.handle(event(self.user, "ارتباط با سازنده"))
         self.assertIn("@osine1", self.api.sent[-1][1])
         self.app.handle(event(self.user, "خرید ربات"))

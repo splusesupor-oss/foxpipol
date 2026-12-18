@@ -549,7 +549,11 @@ class Bot:
             self.api.send(chat_id, "کد تخفیف را ارسال کنید. برای لغو بنویسید: انصراف")
         elif text == "پشتیبانی":
             self.store.state(uid, None)
-            self.api.send(chat_id, f"پشتیبانی: @{self.support_username}")
+            self.api.send(
+                chat_id,
+                f"ربات پشتیبانی: @{self.support_username}\n"
+                "پشتیبانی مجموعه روباه : @support_fox",
+            )
         elif text == "ارتباط با سازنده":
             self.store.state(uid, None)
             self.api.send(chat_id, f"ارتباط با سازنده: @{self.owner_username}")
