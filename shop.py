@@ -112,7 +112,10 @@ class Shop:
         self.last_outbox_error = 0.0
 
     def owners(self):
-        return self.bot.admin_tools.owner_recipients()
+        """Owner ids, preferring the ones whose account already started the bot."""
+        admin = self.bot.admin_tools
+        usable = admin.usable_owners()
+        return usable or admin.owner_recipients()
 
     def is_owner(self, uid):
         return uid == self.owner_id or uid in self.bot.admin_tools.owners()
@@ -276,6 +279,10 @@ class Shop:
     def send_owner_order(self, order):
         msg, keys = self.owner_view(order)
         last_error = None
+        usable = self.bot.admin_tools.usable_owners()
+        if self.owner_id not in usable:
+            # OWNER_ID cannot receive private messages; tell the owner accounts that can.
+            self.warn_owner_id(usable)
         for uid in self.owners():
             try:
                 self.api.send_picture(uid,msg,keys,photo_id=order['receipt_file_id'])
@@ -286,6 +293,20 @@ class Shop:
             # Keep the order queued so it is retried; the owner must /start the bot.
             raise last_error or RuntimeError('no reachable owner')
         with self.db: self.db.execute("UPDATE shop_orders SET owner_sent=1 WHERE id=?",(order['id'],))
+
+    def warn_owner_id(self, usable):
+        """OWNER_ID points at an account the bot cannot message (never started it)."""
+        if time.monotonic() - self.last_outbox_error < 120:
+            return
+        self.last_outbox_error = time.monotonic()
+        text = ("هشدار: ارسال سفارش‌ها به شناسه OWNER_ID تنظیم‌شده ناموفق است "
+                "(آن حساب هنوز ربات را /start نکرده یا شناسه اشتباه است). "
+                "برای رفع کامل، مقدار OWNER_ID را در .env اصلاح کنید.")
+        for uid in usable:
+            try:
+                self.api.send(uid, text)
+            except Exception:
+                pass
 
     def update_owner_message(self, order, mid):
         msg, keys = self.owner_view(order)
@@ -298,7 +319,8 @@ class Shop:
                if order['status']=='approved' else "سفارش شما به دلیل نامعتبر بودن رد شد")
         self.api.send(order['user_id'],msg)
         with self.db: self.db.execute("UPDATE shop_orders SET status_sent=1 WHERE id=? AND status=?",(order['id'],order['status']))
-        for uid in self.owners():
+        usable = self.bot.admin_tools.usable_owners()
+        for uid in usable:
             try:
                 if uid != order['user_id']:
                     self.api.send(uid, f"سفارش #{order['id']} ({order['tracking']}) وضعیتش «{'تأیید شده' if order['status']=='approved' else 'رد شده'}» شد.")

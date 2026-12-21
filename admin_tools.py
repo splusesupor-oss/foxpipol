@@ -94,6 +94,14 @@ class AdminTools:
             return True
         return False
 
+    def reachable(self, uid):
+        """An id is usable only if that account has already talked to the bot."""
+        return bool(self.db.execute('SELECT 1 FROM members WHERE user_id=?', (uid,)).fetchone())
+
+    def usable_owners(self, primary=None):
+        """Owner ids that can actually receive a private message, in priority order."""
+        return [uid for uid in self.owner_recipients(primary) if self.reachable(uid)]
+
     def owner_recipients(self, primary=None):
         ids = []
         for uid in [self.owner, primary, *self.owners()]:
@@ -113,19 +121,20 @@ class AdminTools:
                 ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
                 display_name=COALESCE(excluded.display_name,members.display_name)''', (uid,username,display))
 
-    def list_members(self):
+    def list_members(self, uid=None):
+        uid = self.owner if uid is None else uid
         rows = self.db.execute('SELECT username,display_name FROM members ORDER BY user_id').fetchall()
         if not rows:
-            self.api.send(self.owner, 'هنوز عضوی ثبت نشده است.')
+            self.api.send(uid, 'هنوز عضوی ثبت نشده است.')
             return
         lines = [f'اعضای ربات: {len(rows)} نفر']
         for i,(username,name) in enumerate(rows,1):
             label = '@'+username if username else (name or 'نام ثبت نشده')
             line = f'{i}. {label}'
             if sum(len(html.escape(x, quote=False))+1 for x in lines)+len(html.escape(line, quote=False))>3000:
-                self.api.send(self.owner,'\n'.join(lines)); lines=['ادامه اعضا:']
+                self.api.send(uid,'\n'.join(lines)); lines=['ادامه اعضا:']
             lines.append(line)
-        self.api.send(self.owner,'\n'.join(lines))
+        self.api.send(uid,'\n'.join(lines))
 
     def draft(self, uid=None):
         uid = self.owner if uid is None else uid
@@ -211,9 +220,24 @@ class AdminTools:
                 return True
             return False
         if text in ('دیدن اعضا','اعضا'):
-            self.cancel(uid); self.list_members(); return True
+            self.cancel(uid); self.list_members(uid); return True
         if text in ('اطلاع رسانی','اطلاع‌رسانی'):
             self.start(uid); return True
+        if text.startswith('/ownerid '):
+            value = (re.findall(r'\S+', text.translate(DIGITS)) or [''])[-1]
+            if not value.isdigit() or int(value) <= 0:
+                self.api.send(uid, 'شناسه عددی معتبر بفرستید؛ نمونه: /ownerid 70355588'); return True
+            env = (self.bot.root / '.env')
+            try:
+                lines = env.read_text(encoding='utf-8').splitlines() if env.exists() else []
+                lines = [l for l in lines if not (not l.lstrip().startswith('#') and '=' in l and l.split('=', 1)[0].strip() == 'OWNER_ID')]
+                lines.append('OWNER_ID=' + value)
+                env.write_text('\n'.join(lines).strip() + '\n', encoding='utf-8')
+            except OSError:
+                self.api.send(uid, 'فایل .env قابل نوشتن نیست؛ مقدار OWNER_ID را دستی اصلاح کنید.'); return True
+            self.add_owner(int(value), 'OWNER_ID')
+            self.api.send(uid, f'OWNER_ID در .env روی {value} ذخیره شد؛ برای اعمال کامل ربات را یک بار ریاستارت کنید.')
+            return True
         if text == 'لیست مالکان':
             self.list_owners(uid); return True
         if text.startswith('کد تأیید'):

@@ -433,6 +433,7 @@ def describe_code(code, record):
 class Bot:
     def __init__(self, api, store, owner_id, owner_username, support_username):
         self.api, self.store, self.owner_id = api, store, owner_id
+        self.owner_id = owner_id
         self.owner_username = owner_username.lstrip("@")
         self.support_username = support_username.lstrip("@")
         extra = os.environ.get("OWNER_USERNAMES", "support_fox")
@@ -481,6 +482,10 @@ class Bot:
         else:
             self.api.send(chat_id, "خرید لغو شد. به منوی اصلی بازگشتید.")
         self.store.finish_rules(uid, mid, accepted)
+
+    def reachable(self, uid):
+        """True when uid can receive private messages from the bot."""
+        return self.admin_tools.reachable(uid)
 
     def handle(self, update):
         callback = update.get("callback_query")
@@ -633,7 +638,9 @@ def run():
         return 1
     bot = Bot(api, store, owner, os.environ.get("OWNER_USERNAME", "osine1"), os.environ.get("SUPPORT_USERNAME", "Aifox_bot"))
     bot.admin_tools.add_owner(owner, 'OWNER_ID')
-    print("شناسه‌های مالک فعال: " + ", ".join(str(x) for x in bot.admin_tools.owner_recipients()), flush=True)
+    reachable = bot.admin_tools.usable_owners()
+    print("شناسه‌های مالک: " + (", ".join(str(x) for x in bot.admin_tools.owner_recipients()) or "هیچ"), flush=True)
+    print("شناسه‌های قابل‌ارسال: " + (", ".join(str(x) for x in reachable) or "هیچ (مالک باید در پیوی ربات /start بزند)"), flush=True)
     print("ربات آماده است. برای توقف Ctrl+C بزنید.", flush=True)
     last_error = None
     last_error_at = 0.0

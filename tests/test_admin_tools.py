@@ -174,4 +174,41 @@ class AdminTests(unittest.TestCase):
         self.message(999,'تایید مالک unknown_user')
         self.assertIn('ثبت نشده',self.api.sent[-1][1])
 
+    def test_stale_owner_id_never_blocks_reachable_owner(self):
+        class Api400:
+            def __init__(self):
+                self.sent=[]; self.mid=50
+            def send(self,uid,text,rows=None): self.sent.append((uid,text)); self.mid+=1; return {'message_id':self.mid}
+            def send_inline(self,uid,text,markup): self.sent.append((uid,text)); self.mid+=1; return {'message_id':self.mid}
+            def send_picture(self,uid,text,markup,**kwargs):
+                if uid==999: raise ApiError('chat not found',code=400)
+                self.sent.append((uid,text)); self.mid+=1; return {'message_id':self.mid}
+            def call(self,method,payload,**kwargs): return {'message_id':9} if method=='copyMessage' else True
+        self.bot=Bot(Api400(),self.store,999,'osine1','support')
+        self.bot.admin_tools.add_owner(999,'OWNER_ID')
+        # the configured owner id is unreachable, the real owner did start the bot
+        with self.store.db:
+            self.store.db.execute("INSERT INTO members(user_id,username) VALUES (888,'support_fox')")
+        self.bot.admin_tools.add_owner(888,'@support_fox')
+        order={'id':1,'tracking':'1234','user_id':11,'username':'u','contact':'@u','group_link':'https://splus.ir/x',
+               'days':30,'amount':120000,'coupon':None,'receipt_file_id':'f','created_at':0,
+               'status':'pending','customer_sent':1,'owner_sent':0,'status_sent':0}
+        self.bot.shop.send_owner_order(order)
+        self.assertIn(888,[u for u,_ in self.bot.api.sent])
+        self.assertTrue(any('OWNER_ID' in t and u==888 for u,t in self.bot.api.sent))
+        # the unreachable id is skipped when picking owners
+        self.assertEqual(self.bot.admin_tools.usable_owners(),[888])
+
+    def test_ownerid_command_rewrites_env(self):
+        import tempfile as _t
+        from pathlib import Path as _p
+        with _t.TemporaryDirectory() as tmp:
+            self.bot.root = _p(tmp)
+            (_p(tmp)/'.env').write_text('BOT_TOKEN=x\nOWNER_ID=71465693\nOWNER_USERNAME=osine1\n', encoding='utf-8')
+            self.message(999,'/ownerid 70355588')
+            text=(_p(tmp)/'.env').read_text(encoding='utf-8')
+            self.assertIn('OWNER_ID=70355588',text)
+            self.assertNotIn('71465693',text)
+            self.assertIn('BOT_TOKEN=x',text)
+
 if __name__=='__main__': unittest.main()
