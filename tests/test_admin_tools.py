@@ -110,4 +110,39 @@ class AdminTests(unittest.TestCase):
         self.assertFalse(any(m=='copyMessage' and p['chat_id']==11 for m,p in self.api.calls))
         self.assertIn('نامشخص',self.api.sent[-1][1])
 
+    def test_owner_by_username_sees_admin_and_orders(self):
+        # The numeric OWNER_ID may be stale; the real owner proves ownership by
+        # messaging the bot from the account whose username matches OWNER_USERNAME.
+        self.message(555,'/admin',username='owner')
+        self.assertTrue(any('پنل مالک' in t for _,t in self.api.sent))
+        self.assertIn(555,self.bot.admin_tools.owners())
+        self.message(555,'دیدن اعضا',username='owner')
+        self.assertTrue(any('اعضای ربات' in t or 'عضوی ثبت نشده' in t for _,t in self.api.sent))
+        self.message(555,'اطلاع رسانی',username='owner')
+        self.assertTrue(any('پیام اطلاع‌رسانی' in t for _,t in self.api.sent))
+        self.message(556,'/admin',username='other')
+        self.assertIn((556,'این بخش فقط برای مالک ربات است.'),self.api.sent)
+        self.message(556,'دیدن اعضا',username='other')
+        self.assertNotIn(556,self.bot.admin_tools.owners())
+
+    def test_order_is_delivered_to_every_known_owner(self):
+        class OnlySecond:
+            def __init__(self):
+                self.sent=[]; self.mid=5
+            def send(self,uid,text,rows=None): self.sent.append((uid,text)); self.mid+=1; return {'message_id':self.mid}
+            def send_inline(self,uid,text,markup): self.sent.append((uid,text)); self.mid+=1; return {'message_id':self.mid}
+            def send_picture(self,uid,text,markup,**kwargs):
+                if uid==999: raise ApiError('forbidden',code=403)
+                self.sent.append((uid,text)); self.mid+=1; return {'message_id':self.mid}
+            def call(self,method,payload,**kwargs): return {'message_id':9} if method=='copyMessage' else True
+        self.bot=Bot(OnlySecond(),self.store,999,'osine1','support')
+        self.bot.admin_tools.add_owner(777,'test')
+        order={'id':1,'tracking':'1234','user_id':11,'username':'u','contact':'@u','group_link':'https://splus.ir/x',
+               'days':30,'amount':120000,'coupon':None,'receipt_file_id':'f','created_at':0,
+               'status':'pending','customer_sent':1,'owner_sent':0,'status_sent':0}
+        self.bot.shop.send_owner_order(order)
+        self.assertIn(777,[u for u,_ in self.bot.api.sent])
+        row=self.store.db.execute('SELECT owner_sent FROM shop_orders WHERE id=1').fetchone()
+        self.assertEqual(row,None)
+
 if __name__=='__main__': unittest.main()

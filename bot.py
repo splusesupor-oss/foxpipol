@@ -492,7 +492,7 @@ class Bot:
         if chat.get("type") != "private" or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0 or chat_id != uid:
             return
         self.admin_tools.record(sender)
-        if uid == self.owner_id and self.admin_tools.handle_message(message):
+        if self.admin_tools.handle_message(message):
             return
         text = message.get("text")
         if text not in ("/start", "منوی اصلی", "منو", "/admin", "خرید ربات", "پشتیبانی", "ارتباط با سازنده", "انصراف") and self.shop.message(uid, sender, message):
@@ -502,7 +502,7 @@ class Bot:
             return
         text = text.strip()
         state, _ = self.store.user(uid)
-        is_owner = uid == self.owner_id
+        is_owner = self.admin_tools.is_owner(uid, sender)
         if text in ("/start", "منوی اصلی", "منو"):
             with self.store.db:
                 self.store.db.execute("DELETE FROM shop_tracking WHERE user_id=?", (uid,))
@@ -622,6 +622,8 @@ def run():
         print("خطای ذخیره‌سازی: فضای خالی و مجوز پوشه ربات را بررسی کنید.", file=sys.stderr)
         return 1
     bot = Bot(api, store, owner, os.environ.get("OWNER_USERNAME", "osine1"), os.environ.get("SUPPORT_USERNAME", "Aifox_bot"))
+    bot.admin_tools.add_owner(owner, 'OWNER_ID')
+    print("شناسه‌های مالک فعال: " + ", ".join(str(x) for x in bot.admin_tools.owner_recipients()), flush=True)
     print("ربات آماده است. برای توقف Ctrl+C بزنید.", flush=True)
     last_error = None
     last_error_at = 0.0

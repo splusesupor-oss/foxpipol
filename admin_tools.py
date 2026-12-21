@@ -10,6 +10,7 @@ class AdminTools:
     def __init__(self, bot):
         self.bot, self.api, self.db = bot, bot.api, bot.store.db
         self.owner = bot.owner_id
+        self.owner_username = getattr(bot, 'owner_username', '') or ''
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS members (
                 user_id INTEGER PRIMARY KEY, username TEXT, display_name TEXT
@@ -42,9 +43,47 @@ class AdminTools:
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(notify_jobs)')}
         if 'next_attempt' not in columns:
             self.db.execute('ALTER TABLE notify_jobs ADD COLUMN next_attempt INTEGER NOT NULL DEFAULT 0')
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS owner_ids (owner_id INTEGER PRIMARY KEY, label TEXT);
+        ''')
         # If the process died during a send, do not risk delivering it twice.
         with self.db:
             self.db.execute("UPDATE notify_targets SET state='unknown' WHERE state='sending'")
+
+    def owners(self):
+        rows = self.db.execute('SELECT owner_id FROM owner_ids ORDER BY owner_id').fetchall()
+        return [r[0] for r in rows]
+
+    def add_owner(self, uid, label=''):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO owner_ids(owner_id,label) VALUES (?,?)', (uid, label))
+
+    def is_owner(self, uid, sender=None):
+        if uid == self.owner or uid in self.owners():
+            return True
+        if sender is not None and self.remember_owner(sender):
+            return True
+        return False
+
+    def remember_owner(self, sender):
+        """Keep every id that successfully passed an owner-only check."""
+        if sender.get('id') == self.owner:
+            self.add_owner(self.owner, 'OWNER_ID')
+            return False
+        username = sender.get('username')
+        username = username.strip().lstrip('@') if isinstance(username, str) else ''
+        if username and username.lower() == self.owner_username.lower():
+            self.add_owner(sender['id'], '@' + username)
+            self.api.send(sender['id'], 'این شناسه به‌عنوان مالک اضافه شد و از این پس سفارش‌ها و پیام‌های مالک برای شما هم ارسال می‌شود.')
+            return True
+        return False
+
+    def owner_recipients(self, primary=None):
+        ids = []
+        for uid in [self.owner, primary, *self.owners()]:
+            if type(uid) is int and uid > 0 and uid not in ids:
+                ids.append(uid)
+        return ids
 
     def record(self, sender):
         uid = sender['id']
@@ -72,75 +111,101 @@ class AdminTools:
             lines.append(line)
         self.api.send(self.owner,'\n'.join(lines))
 
-    def draft(self):
-        return self.db.execute('SELECT stage,source_message,prompt_message,target FROM notify_draft WHERE owner_id=?',(self.owner,)).fetchone()
+    def draft(self, uid=None):
+        uid = self.owner if uid is None else uid
+        return self.db.execute('SELECT stage,source_message,prompt_message,target FROM notify_draft WHERE owner_id=?',(uid,)).fetchone()
 
-    def cancel(self):
-        with self.db: self.db.execute('DELETE FROM notify_draft WHERE owner_id=?',(self.owner,))
+    def cancel(self, uid=None):
+        uid = self.owner if uid is None else uid
+        with self.db: self.db.execute('DELETE FROM notify_draft WHERE owner_id=?',(uid,))
 
-    def start(self):
+    def start(self, uid=None):
+        uid = self.owner if uid is None else uid
         if self.db.execute("SELECT 1 FROM notify_jobs WHERE state='active' LIMIT 1").fetchone():
-            self.api.send(self.owner,'یک اطلاع‌رسانی در حال ارسال است؛ پس از پایان دوباره تلاش کنید.')
+            self.api.send(uid,'یک اطلاع‌رسانی در حال ارسال است؛ پس از پایان دوباره تلاش کنید.')
             return
         with self.db:
-            self.db.execute("INSERT INTO notify_draft(owner_id,stage) VALUES (?, 'message') ON CONFLICT(owner_id) DO UPDATE SET stage='message', source_message=NULL,prompt_message=NULL,target=NULL",(self.owner,))
-        self.api.send(self.owner,'پیام اطلاع‌رسانی را بفرستید؛ متن یا رسانه پذیرفته می‌شود. برای لغو «انصراف» را بفرستید.')
+            self.db.execute("INSERT INTO notify_draft(owner_id,stage) VALUES (?, 'message') ON CONFLICT(owner_id) DO UPDATE SET stage='message', source_message=NULL,prompt_message=NULL,target=NULL",(uid,))
+        self.api.send(uid,'پیام اطلاع‌رسانی را بفرستید؛ متن یا رسانه پذیرفته می‌شود. برای لغو «انصراف» را بفرستید.')
 
-    def count_prompt(self):
+    def owner_alert(self, text, primary=None):
+        """Send to every known owner id; True when at least one send worked."""
+        delivered = False
+        for uid in self.owner_recipients(primary):
+            try:
+                self.api.send(uid, text)
+                delivered = True
+            except Exception:
+                continue
+        return delivered
+
+    def count_prompt(self, uid=None):
+        uid = self.owner if uid is None else uid
         total = self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0]
-        result = self.api.send_inline(self.owner,f'به چند نفر ارسال شود؟ عدد را بفرستید یا همه اعضا را انتخاب کنید. اعضای فعلی: {total}',inline([[('همه اعضا','notify:all'),('لغو','notify:cancel')]]))
+        result = self.api.send_inline(uid,f'به چند نفر ارسال شود؟ عدد را بفرستید یا همه اعضا را انتخاب کنید. اعضای فعلی: {total}',inline([[('همه اعضا','notify:all'),('لغو','notify:cancel')]]))
         mid = result.get('message_id') if isinstance(result,dict) else None
         if type(mid) is not int or mid <= 0: raise ShopError('شناسه پیام اطلاع‌رسانی دریافت نشد.')
-        with self.db: self.db.execute("UPDATE notify_draft SET stage='count',prompt_message=? WHERE owner_id=?",(mid,self.owner))
+        with self.db: self.db.execute("UPDATE notify_draft SET stage='count',prompt_message=? WHERE owner_id=?",(mid,uid))
 
-    def confirm_prompt(self, target):
-        row=self.draft()
+    def confirm_prompt(self, target, uid=None):
+        uid = self.owner if uid is None else uid
+        row=self.draft(uid)
         if not row or row[0]!='count': return
         total=self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0]
         target=min(target,total)
         if target < 1:
-            self.cancel(); self.api.send(self.owner,'هنوز عضوی برای اطلاع‌رسانی وجود ندارد.'); return
-        self.api.send(self.owner,'پیش‌نمایش پیام:')
-        self.api.call('copyMessage',{'chat_id':self.owner,'from_chat_id':self.owner,'message_id':row[1]})
-        result=self.api.send_inline(self.owner,f'این پیام برای {target} نفر ارسال شود؟',inline([[('تأیید ارسال','notify:send'),('لغو','notify:cancel')]]))
+            self.cancel(uid); self.api.send(uid,'هنوز عضوی برای اطلاع‌رسانی وجود ندارد.'); return
+        self.api.send(uid,'پیش‌نمایش پیام:')
+        self.api.call('copyMessage',{'chat_id':uid,'from_chat_id':uid,'message_id':row[1]})
+        result=self.api.send_inline(uid,f'این پیام برای {target} نفر ارسال شود؟',inline([[('تأیید ارسال','notify:send'),('لغو','notify:cancel')]]))
         mid=result.get('message_id') if isinstance(result,dict) else None
         if type(mid) is not int or mid<=0: raise ShopError('شناسه پیام تأیید دریافت نشد.')
-        with self.db: self.db.execute("UPDATE notify_draft SET stage='confirm',prompt_message=?,target=? WHERE owner_id=?",(mid,target,self.owner))
+        with self.db: self.db.execute("UPDATE notify_draft SET stage='confirm',prompt_message=?,target=? WHERE owner_id=?",(mid,target,uid))
 
     def handle_message(self, message):
+        sender = message.get('from') or {}
+        uid = sender.get('id')
+        if not self.is_owner(uid, sender): return False
         text = message.get('text')
         text = text.strip() if isinstance(text,str) else ''
         if text in ('دیدن اعضا','اعضا'):
-            self.cancel(); self.list_members(); return True
+            self.cancel(uid); self.list_members(); return True
         if text in ('اطلاع رسانی','اطلاع‌رسانی'):
-            self.start(); return True
-        row=self.draft()
+            self.start(uid); return True
+        if text == 'حذف مالک':
+            if uid == self.owner:
+                self.api.send(uid,'شناسه اصلی OWNER_ID از تنظیمات .env حذف نمی‌شود.')
+            else:
+                with self.db: self.db.execute('DELETE FROM owner_ids WHERE owner_id=?',(uid,))
+                self.api.send(uid,'این شناسه از فهرست مالکان حذف شد.')
+            return True
+        row=self.draft(uid)
         if not row: return False
         if text in ('انصراف','لغو','/cancel','/start','منوی اصلی','منو','/admin'):
-            self.cancel(); self.api.send(self.owner,'اطلاع‌رسانی لغو شد.'); return True
+            self.cancel(uid); self.api.send(uid,'اطلاع‌رسانی لغو شد.'); return True
         if row[0]=='message':
             mid=message.get('message_id')
             if type(mid) is not int or mid <= 0 or not (text or any(message.get(k) for k in ('photo','video','document','audio','voice','sticker','animation'))):
-                self.api.send(self.owner,'لطفاً یک متن یا رسانه معتبر بفرستید.'); return True
-            with self.db: self.db.execute("UPDATE notify_draft SET source_message=? WHERE owner_id=?",(mid,self.owner))
-            self.count_prompt(); return True
+                self.api.send(uid,'لطفاً یک متن یا رسانه معتبر بفرستید.'); return True
+            with self.db: self.db.execute("UPDATE notify_draft SET source_message=? WHERE owner_id=?",(mid,uid))
+            self.count_prompt(uid); return True
         if row[0]=='count':
             n=text.translate(DIGITS)
             if not n.isascii() or not n.isdigit() or len(n)>9 or int(n)<1:
-                self.api.send(self.owner,'عدد صحیح بزرگ‌تر از صفر بفرستید یا همه اعضا را انتخاب کنید.'); return True
-            self.confirm_prompt(int(n)); return True
-        self.api.send(self.owner,'برای ارسال یا لغو از دکمه‌های پیش‌نمایش استفاده کنید.')
+                self.api.send(uid,'عدد صحیح بزرگ‌تر از صفر بفرستید یا همه اعضا را انتخاب کنید.'); return True
+            self.confirm_prompt(int(n),uid); return True
+        self.api.send(uid,'برای ارسال یا لغو از دکمه‌های پیش‌نمایش استفاده کنید.')
         return True
 
     def callback(self, query, uid, mid):
-        data=query.get('data',''); row=self.draft() if uid==self.owner else None
+        data=query.get('data',''); row=self.draft(uid) if (uid==self.owner or uid in self.owners()) else None
         def answer(text): self.api.call('answerCallbackQuery',{'callback_query_id':query['id'],'text':text})
         if not row or row[2]!=mid or data not in ('notify:all','notify:cancel','notify:send'):
             answer('دسترسی مجاز نیست یا درخواست منقضی شده است.'); return
         if data=='notify:cancel':
-            self.cancel(); answer('لغو شد.'); self.api.send(self.owner,'اطلاع‌رسانی لغو شد.'); return
+            self.cancel(uid); answer('لغو شد.'); self.api.send(uid,'اطلاع‌رسانی لغو شد.'); return
         if data=='notify:all' and row[0]=='count':
-            answer('همه اعضا انتخاب شدند.'); self.confirm_prompt(self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0]); return
+            answer('همه اعضا انتخاب شدند.'); self.confirm_prompt(self.db.execute('SELECT COUNT(*) FROM members').fetchone()[0],uid); return
         if data=='notify:send' and row[0]=='confirm':
             with self.db:
                 cur=self.db.execute('INSERT INTO notify_jobs(owner_id,source_message,target) VALUES (?,?,?)',(uid,row[1],row[3]))

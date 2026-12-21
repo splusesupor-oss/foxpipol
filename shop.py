@@ -111,6 +111,12 @@ class Shop:
         self.db.commit()
         self.last_outbox_error = 0.0
 
+    def owners(self):
+        return self.bot.admin_tools.owner_recipients()
+
+    def is_owner(self, uid):
+        return uid == self.owner_id or uid in self.bot.admin_tools.owners()
+
     def draft(self, uid):
         row = self.db.execute("SELECT stage,username,group_link,contact,coupon,days,price,plan_message,payment_message FROM shop_drafts WHERE user_id=?", (uid,)).fetchone()
         if not row:
@@ -269,7 +275,16 @@ class Shop:
 
     def send_owner_order(self, order):
         msg, keys = self.owner_view(order)
-        self.api.send_picture(self.owner_id,msg,keys,photo_id=order['receipt_file_id'])
+        last_error = None
+        for uid in self.owners():
+            try:
+                self.api.send_picture(uid,msg,keys,photo_id=order['receipt_file_id'])
+                break
+            except Exception as error:
+                last_error = error
+        else:
+            # Keep the order queued so it is retried; the owner must /start the bot.
+            raise last_error or RuntimeError('no reachable owner')
         with self.db: self.db.execute("UPDATE shop_orders SET owner_sent=1 WHERE id=?",(order['id'],))
 
     def update_owner_message(self, order, mid):
@@ -283,6 +298,12 @@ class Shop:
                if order['status']=='approved' else "سفارش شما به دلیل نامعتبر بودن رد شد")
         self.api.send(order['user_id'],msg)
         with self.db: self.db.execute("UPDATE shop_orders SET status_sent=1 WHERE id=? AND status=?",(order['id'],order['status']))
+        for uid in self.owners():
+            try:
+                if uid != order['user_id']:
+                    self.api.send(uid, f"سفارش #{order['id']} ({order['tracking']}) وضعیتش «{'تأیید شده' if order['status']=='approved' else 'رد شده'}» شد.")
+            except Exception:
+                pass
 
     def flush(self):
         # Pending delivery flags survive restarts; failed deliveries remain queued.
@@ -406,19 +427,19 @@ class Shop:
             parts=data.split(':')
             if len(parts)!=4 or not parts[3].isdigit(): answer('درخواست نامعتبر است.'); return True
             order=self.order(int(parts[3])); kind=parts[2]
-            allowed=order and ((kind=='tracking' and uid==order['user_id']) or (kind in ('contact','group') and uid==self.owner_id))
+            allowed=order and ((kind=='tracking' and uid==order['user_id']) or (kind in ('contact','group') and self.is_owner(uid)))
             if not allowed: answer('دسترسی مجاز نیست.'); return True
             answer(); self.api.send(uid,{'tracking':order['tracking'],'contact':order['contact'],'group':order['group_link']}[kind]); return True
         if data.startswith('shop:status:'):
             parts = data.split(':')
-            if uid != self.owner_id or len(parts) != 3 or not parts[2].isdigit():
+            if not self.is_owner(uid) or len(parts) != 3 or not parts[2].isdigit():
                 answer('دسترسی مجاز نیست.'); return True
             order = self.order(int(parts[2]))
             label = {'pending': 'در انتظار تأیید', 'approved': 'تأیید شده', 'rejected': 'رد شده'}.get(order['status']) if order else None
             answer('وضعیت سفارش: ' + label if label else 'سفارش پیدا نشد.'); return True
         if data.startswith('shop:approve:') or data.startswith('shop:reject:'):
             part=data.split(':')
-            if uid!=self.owner_id or len(part)!=3 or not part[2].isdigit(): answer('دسترسی مجاز نیست.'); return True
+            if not self.is_owner(uid) or len(part)!=3 or not part[2].isdigit(): answer('دسترسی مجاز نیست.'); return True
             order=self.order(int(part[2]))
             if not order: answer('سفارش پیدا نشد.'); return True
             new_status='approved' if part[1]=='approve' else 'rejected'
