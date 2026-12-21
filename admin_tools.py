@@ -1,6 +1,7 @@
 """Owner-only member directory and resumable notification broadcasts."""
 import html
 import re
+import secrets
 import time
 
 from shop import DIGITS, inline, ShopError
@@ -10,6 +11,8 @@ class AdminTools:
     def __init__(self, bot):
         self.bot, self.api, self.db = bot, bot.api, bot.store.db
         self.owner = bot.owner_id
+        names = getattr(bot, 'owner_usernames', None) or [getattr(bot, 'owner_username', '') or '']
+        self.owner_usernames = {n.strip().lstrip('@').lower() for n in names if n and n.strip().lstrip('@')}
         self.owner_username = getattr(bot, 'owner_username', '') or ''
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS members (
@@ -45,6 +48,9 @@ class AdminTools:
             self.db.execute('ALTER TABLE notify_jobs ADD COLUMN next_attempt INTEGER NOT NULL DEFAULT 0')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS owner_ids (owner_id INTEGER PRIMARY KEY, label TEXT);
+            CREATE TABLE IF NOT EXISTS bind_codes (
+                code TEXT PRIMARY KEY, created_by INTEGER NOT NULL, expires INTEGER NOT NULL
+            );
         ''')
         # If the process died during a send, do not risk delivering it twice.
         with self.db:
@@ -65,6 +71,16 @@ class AdminTools:
             return True
         return False
 
+    def bind(self, code, uid):
+        """Bind the unverified sender who sent /bind <code> to the owner list."""
+        row = self.db.execute('SELECT created_by,expires FROM bind_codes WHERE code=?', (code,)).fetchone()
+        if not row or row[1] < int(time.time()):
+            return False
+        with self.db:
+            self.db.execute('DELETE FROM bind_codes WHERE code=?', (code,))
+        self.add_owner(uid, 'bind')
+        return True
+
     def remember_owner(self, sender):
         """Keep every id that successfully passed an owner-only check."""
         if sender.get('id') == self.owner:
@@ -72,7 +88,7 @@ class AdminTools:
             return False
         username = sender.get('username')
         username = username.strip().lstrip('@') if isinstance(username, str) else ''
-        if username and username.lower() == self.owner_username.lower():
+        if username and username.lower() in self.owner_usernames:
             self.add_owner(sender['id'], '@' + username)
             self.api.send(sender['id'], 'این شناسه به‌عنوان مالک اضافه شد و از این پس سفارش‌ها و پیام‌های مالک برای شما هم ارسال می‌شود.')
             return True
@@ -162,23 +178,76 @@ class AdminTools:
         if type(mid) is not int or mid<=0: raise ShopError('شناسه پیام تأیید دریافت نشد.')
         with self.db: self.db.execute("UPDATE notify_draft SET stage='confirm',prompt_message=?,target=? WHERE owner_id=?",(mid,target,uid))
 
+    def new_code(self, uid):
+        code = f'{secrets.randbelow(900000)+100000}'
+        with self.db:
+            self.db.execute('DELETE FROM bind_codes WHERE expires<?', (int(time.time()),))
+            self.db.execute('INSERT OR REPLACE INTO bind_codes(code,created_by,expires) VALUES (?,?,?)',
+                            (code, uid, int(time.time()) + 900))
+        return code
+
+    def list_owners(self, uid):
+        rows = self.db.execute('SELECT owner_id,label FROM owner_ids ORDER BY owner_id').fetchall()
+        lines = [f'شناسه اصلی (OWNER_ID): {self.owner}']
+        lines += [f'{oid}' + (f' ({label})' if label else '') for oid, label in rows if oid != self.owner]
+        lines.append('یوزرنیم‌های مالک: ' + ', '.join('@' + n for n in sorted(self.owner_usernames)) if self.owner_usernames else 'یوزرنیم مالک ثبت نشده است.')
+        self.api.send(uid, '\n'.join(lines))
+
     def handle_message(self, message):
         sender = message.get('from') or {}
         uid = sender.get('id')
-        if not self.is_owner(uid, sender): return False
         text = message.get('text')
         text = text.strip() if isinstance(text,str) else ''
+        if not self.is_owner(uid, sender):
+            if text in ('/id', 'آیدی من', '/whoami'):
+                self.api.send(uid, f'شناسه عددی شما: {uid}')
+                return True
+            if text.lower().startswith('/bind '):
+                code = text.split(None, 1)[1].strip()
+                if self.bind(code, uid):
+                    self.api.send(uid, 'این شناسه به‌عنوان مالک ثبت شد؛ از این پس پنل، اعضا، اطلاع‌رسانی و سفارش‌ها را دریافت می‌کنید.')
+                else:
+                    self.api.send(uid, 'کد تأیید نامعتبر یا منقضی است.')
+                return True
+            return False
         if text in ('دیدن اعضا','اعضا'):
             self.cancel(uid); self.list_members(); return True
         if text in ('اطلاع رسانی','اطلاع‌رسانی'):
             self.start(uid); return True
+        if text == 'لیست مالکان':
+            self.list_owners(uid); return True
+        if text.startswith('کد تأیید'):
+            self.api.send(uid, 'برای افزودن مالک جدید، حسابی که باید مالک شود در پیوی ربات این دستور را بفرستد:\n'
+                               f'/bind {self.new_code(uid)}\nکد تا ۱۵ دقیقه معتبر است.')
+            return True
+        if text.startswith('افزودن مالک'):
+            value = (re.findall(r'\S+', text.translate(DIGITS)) or [''])[-1]
+            if not value.isascii() or not value.isdigit() or int(value) <= 0:
+                self.api.send(uid, 'شناسه عددی را بفرستید؛ نمونه: افزودن مالک 1234567'); return True
+            self.add_owner(int(value), 'manual')
+            self.api.send(uid, f'شناسه {int(value)} به فهرست مالکان اضافه شد.'); return True
+        if text.startswith(('تایید مالک','تأیید مالک')):
+            match = re.fullmatch(r'(?:تایید|تأیید)\s+مالک\s+@?(\S+)', text)
+            name = match.group(1) if match else ''
+            row = self.db.execute('SELECT user_id FROM members WHERE username=? COLLATE NOCASE', (name,)).fetchone()
+            if not name or not row:
+                self.api.send(uid, 'این یوزرنیم در اعضای ربات ثبت نشده است؛ آن حساب اول باید در پیوی ربات /start بزند.')
+                return True
+            self.add_owner(row[0], '@' + name.lower())
+            self.api.send(uid, f'شناسه {row[0]} (@{name}) به فهرست مالکان اضافه شد.'); return True
         if text == 'حذف مالک':
             if uid == self.owner:
-                self.api.send(uid,'شناسه اصلی OWNER_ID از تنظیمات .env حذف نمی‌شود.')
+                self.api.send(uid,'شناسه اصلی OWNER_ID از تنظیمات .env حذف نمی‌شود؛ برای حذف بقیه بفرستید: حذف مالک 1234567')
             else:
                 with self.db: self.db.execute('DELETE FROM owner_ids WHERE owner_id=?',(uid,))
                 self.api.send(uid,'این شناسه از فهرست مالکان حذف شد.')
             return True
+        if text.startswith('حذف مالک'):
+            value = (re.findall(r'\S+', text.translate(DIGITS)) or [''])[-1]
+            if not value.isdigit() or int(value) == self.owner:
+                self.api.send(uid, 'شناسه عددی معتبر بفرستید؛ شناسه اصلی OWNER_ID حذف نمی‌شود.'); return True
+            with self.db: self.db.execute('DELETE FROM owner_ids WHERE owner_id=?',(int(value),))
+            self.api.send(uid, 'شناسه از فهرست مالکان حذف شد.'); return True
         row=self.draft(uid)
         if not row: return False
         if text in ('انصراف','لغو','/cancel','/start','منوی اصلی','منو','/admin'):

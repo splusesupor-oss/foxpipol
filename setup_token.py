@@ -12,7 +12,7 @@ import warnings
 
 ROOT = Path(__file__).resolve().parent
 TOKEN = re.compile(r"^[0-9]+:[A-Za-z0-9_-]+$")
-DEFAULTS = "OWNER_ID=70355588\nOWNER_USERNAME=osine1\nSUPPORT_USERNAME=Aifox_bot\n"
+DEFAULTS = "OWNER_ID=70355588\nOWNER_USERNAME=osine1\nOWNER_USERNAMES=support_fox\nSUPPORT_USERNAME=Aifox_bot\n"
 
 
 def token_in_text(text):

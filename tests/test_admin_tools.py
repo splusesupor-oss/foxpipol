@@ -145,4 +145,33 @@ class AdminTests(unittest.TestCase):
         row=self.store.db.execute('SELECT owner_sent FROM shop_orders WHERE id=1').fetchone()
         self.assertEqual(row,None)
 
+    def test_support_username_is_owner_and_can_add_owners(self):
+        self.message(600,'/admin',username='support_fox')
+        self.assertTrue(any('پنل مالک' in t for _,t in self.api.sent))
+        self.assertIn(600,self.bot.admin_tools.owners())
+        self.message(600,'لیست مالکان',username='support_fox')
+        self.assertIn('70355588' if False else str(self.bot.owner_id),self.api.sent[-1][1])
+        self.message(600,'کد تأیید',username='support_fox')
+        code=self.api.sent[-1][1].split('/bind ')[1].split()[0]
+        # the second account is not an owner until it redeems the code
+        self.message(601,'/bind '+'000000',username='newfox')
+        self.assertIn('نامعتبر',self.api.sent[-1][1])
+        self.assertNotIn(601,self.bot.admin_tools.owners())
+        self.message(601,'/bind '+code,username='newfox')
+        self.assertIn(601,self.bot.admin_tools.owners())
+        self.message(601,'/admin',username='newfox')
+        self.assertTrue(any('پنل مالک' in t for _,t in self.api.sent))
+        self.message(601,'حذف مالک',username='newfox')
+        self.assertNotIn(601,self.bot.admin_tools.owners())
+
+    def test_id_command_and_confirm_by_username(self):
+        self.message(999,'/admin')  # register the configured owner id
+        self.message(700,'/id',first='کاربر')
+        self.assertIn('700',self.api.sent[-1][1])
+        self.message(701,'/start',username='foxpay')
+        self.message(999,'تایید مالک foxpay')
+        self.assertIn(701,self.bot.admin_tools.owners())
+        self.message(999,'تایید مالک unknown_user')
+        self.assertIn('ثبت نشده',self.api.sent[-1][1])
+
 if __name__=='__main__': unittest.main()

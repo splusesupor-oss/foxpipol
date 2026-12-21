@@ -435,6 +435,9 @@ class Bot:
         self.api, self.store, self.owner_id = api, store, owner_id
         self.owner_username = owner_username.lstrip("@")
         self.support_username = support_username.lstrip("@")
+        extra = os.environ.get("OWNER_USERNAMES", "support_fox")
+        self.owner_usernames = {n.strip().lstrip("@").lower()
+                                for n in [self.owner_username, *extra.split(",")] if n and n.strip().lstrip("@")}
         self.root = ROOT
         self.shop = Shop(self)
         self.admin_tools = AdminTools(self)
@@ -495,6 +498,10 @@ class Bot:
         if self.admin_tools.handle_message(message):
             return
         text = message.get("text")
+        if isinstance(text, str) and text.strip().startswith("/bind"):
+            self.api.send(chat_id, "کد تأیید نامعتبر یا منقضی است.")
+            return
+        text = message.get("text")
         if text not in ("/start", "منوی اصلی", "منو", "/admin", "خرید ربات", "پشتیبانی", "ارتباط با سازنده", "انصراف") and self.shop.message(uid, sender, message):
             return
         if not isinstance(text, str):
@@ -503,6 +510,8 @@ class Bot:
         text = text.strip()
         state, _ = self.store.user(uid)
         is_owner = self.admin_tools.is_owner(uid, sender)
+        if is_owner and isinstance(text, str) and self.admin_tools.handle_message(message):
+            return
         if text in ("/start", "منوی اصلی", "منو"):
             with self.store.db:
                 self.store.db.execute("DELETE FROM shop_tracking WHERE user_id=?", (uid,))
@@ -516,7 +525,8 @@ class Bot:
                 self.api.send(chat_id, "این بخش فقط برای مالک ربات است.")
                 return
             self.store.state(uid, None)
-            self.api.send(chat_id, "پنل مالک: مدیریت کدها، اعضا و اطلاع‌رسانی", ADMIN)
+            self.api.send(chat_id, "پنل مالک: مدیریت کدها، اعضا و اطلاع‌رسانی\n"
+                                   "دستورهای متنی: لیست مالکان | افزودن مالک <شناسه> | تایید مالک <یوزرنیم> | حذف مالک <شناسه> | کد تأیید", ADMIN)
         elif text == CANCEL:
             self.shop.reset(uid)
             self.store.state(uid, None)
