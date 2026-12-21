@@ -40,8 +40,8 @@ class BotTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.store = bot.Store(Path(self.temp.name) / "test.sqlite3")
         self.api = FakeApi()
-        self.app = bot.Bot(self.api, self.store, 71465693, "osine1", "Aifox_bot")
-        self.owner = 71465693
+        self.app = bot.Bot(self.api, self.store, 70355588, "osine1", "Aifox_bot")
+        self.owner = 70355588
         self.user = 12345
 
     def tearDown(self):

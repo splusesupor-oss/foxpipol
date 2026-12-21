@@ -21,7 +21,7 @@ class SetupTokenTests(unittest.TestCase):
         self.assertEqual(setup_token.ensure_token(self.root, prompt=lambda _: "123:abc_DEF"), 0)
         config = (self.root / '.env').read_text()
         self.assertIn("BOT_TOKEN=123:abc_DEF", config)
-        self.assertIn("OWNER_ID=71465693", config)
+        self.assertIn("OWNER_ID=70355588", config)
         self.assertEqual((self.root / '.env').stat().st_mode & 0o777, 0o600)
         self.assertEqual(setup_token.ensure_token(self.root, prompt=lambda _: self.fail('prompted again')), 0)
 

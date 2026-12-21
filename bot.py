@@ -594,7 +594,7 @@ def run():
         print("توکن را در فایل خصوصی .env تنظیم کنید.", file=sys.stderr)
         return 1
     try:
-        owner = int(os.environ.get("OWNER_ID", "71465693"))
+        owner = int(os.environ.get("OWNER_ID", "70355588"))
         if owner <= 0:
             raise ValueError
     except ValueError:
