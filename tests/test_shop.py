@@ -67,12 +67,12 @@ class WorkflowTests(unittest.TestCase):
         self.discount(111,pm)
         edit=self.api.sent[-2]
         self.assertEqual(edit[0],'edit')
-        for expected in ('30 روزه » 160,000','37 روزه » 190,000','40 روزه » 220,000','5 روزه » 30,000'):
+        for expected in ('30 روزه » 95,000','37 روزه » 160,000','40 روزه » 180,000','5 روزه » 25,000','10 روزه » 45,000','15 روزه » 70,000','20 روزه » 90,000'):
             self.assertIn(expected,edit[2])
-        self.assertEqual(len(edit[3]['inline_keyboard']),8)
+        self.assertEqual(len(edit[3]['inline_keyboard']),9)
         receipt=self.receipt(111,pm,30)
         order=self.bot.shop.order(1)
-        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,160000,CODE,'pending'))
+        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,95000,CODE,'pending'))
         self.assertRegex(order['tracking'],r'^\d{4}$')
         self.bot.shop.flush()
         customer=[a for a in self.api.sent if a[0]=='inline' and a[1]==111 and 'سفارش شما ثبت شد' in a[2]]
@@ -116,18 +116,18 @@ class WorkflowTests(unittest.TestCase):
     def test_no_username_phone_and_invalid_receipt(self):
         pm=self.prepare(111,None)
         self.assertEqual(self.bot.shop.draft(111)['contact'],'09121234567')
-        self.cb(111,pm,'shop:plan:8'); payment=self.bot.shop.draft(111)['payment_message']
+        self.cb(111,pm,'shop:plan:10'); payment=self.bot.shop.draft(111)['payment_message']
         self.cb(111,payment,'shop:receipt');self.message(111,'این عکس نیست')
         self.assertIn('عکس رسید',self.api.sent[-1][2])
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_orders').fetchone()[0],0)
     def test_copy_outputs_are_private_and_scoped(self):
-        pm=self.prepare();self.receipt(111,pm,8); self.bot.shop.flush()
+        pm=self.prepare();self.receipt(111,pm,10); self.bot.shop.flush()
         self.cb(112,777,'shop:copy:tracking:1')
         self.assertIn('دسترسی مجاز نیست',self.api.calls[-1][1]['text'])
         self.cb(111,777,'shop:copy:tracking:1');self.assertEqual(self.api.sent[-1][2],self.bot.shop.order(1)['tracking'])
         self.cb(999,777,'shop:copy:group:1');self.assertEqual(self.api.sent[-1][2],'https://splus.ir/example_group')
     def test_owner_notification_survives_customer_delivery_failure(self):
-        pm=self.prepare(); self.receipt(111,pm,8)
+        pm=self.prepare(); self.receipt(111,pm,10)
         original=self.api.send_inline
         def fail_user(chat_id,text,markup):
             if chat_id==111: raise RuntimeError('offline')
@@ -150,7 +150,7 @@ class WorkflowTests(unittest.TestCase):
         for action, label in [('approve', 'تأیید شده'), ('reject', 'رد شده')]:
             with self.subTest(action=action):
                 uid = 111 if action == 'approve' else 112
-                pm=self.prepare(uid, 'buyer' + str(uid)); self.receipt(uid,pm,8)
+                pm=self.prepare(uid, 'buyer' + str(uid)); self.receipt(uid,pm,10)
                 order_id=self.store.db.execute('SELECT MAX(id) FROM shop_orders').fetchone()[0]
                 self.bot.shop.flush()
                 mid=self.api.next_id
@@ -169,7 +169,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(self.bot.shop.order(order_id)['status'],'approved' if action=='approve' else 'rejected')
 
     def test_edit_retry_survives_restart_and_user_notification(self):
-        pm=self.prepare(); self.receipt(111,pm,8); self.bot.shop.flush()
+        pm=self.prepare(); self.receipt(111,pm,10); self.bot.shop.flush()
         self.api.fail_edit=True
         self.cb(999,777,'shop:approve:1'); self.bot.shop.flush()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],1)

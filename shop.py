@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-PLANS = {5: 30000, 8: 45000, 16: 90000, 30: 190000, 37: 220000, 40: 250000}
+PLANS = {5: 25000, 10: 45000, 15: 70000, 20: 90000, 30: 125000, 37: 190000, 40: 210000}
 CODE = "FOXPOLIBOT"
 DISCOUNT = 30000
 CARD = "6277601447969161"
