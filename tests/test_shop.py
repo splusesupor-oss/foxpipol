@@ -1,3 +1,5 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,6 +184,35 @@ class WorkflowTests(unittest.TestCase):
         self.api.fail_edit=False; self.bot.shop.flush()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],0)
         self.assertTrue(any(x[0]=='edit_photo' and x[3][0]==777 and 'تأیید شده' in x[2] for x in self.api.sent))
+
+    def test_outbox_failure_is_logged_once_per_order(self):
+        pm=self.prepare(); self.receipt(111,pm,10)
+        self.api.fail_owner=True
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.bot.shop.flush()
+            self.bot.shop.flush()
+            self.bot.shop.flush()
+        logged=out.getvalue()
+        self.assertEqual(logged.count('ناموفق بود'),1)
+        self.assertIn('#1',logged)
+        self.assertEqual(self.bot.shop.order(1)['owner_sent'],0)
+        # A restart must not re-enable the spam: the marker lives in SQLite.
+        self.store.db.close()
+        self.store=Store(Path(self.temp.name)/'db.sqlite3')
+        self.bot=Bot(self.api,self.store,999,'owner','support')
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.bot.shop.flush()
+        self.assertEqual(out.getvalue(),'')
+        # Once delivered, nothing is logged and the marker is pruned.
+        self.api.fail_owner=False
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.bot.shop.flush()
+        self.assertEqual(out.getvalue(),'')
+        self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_outbox_notified').fetchone()[0],0)
 
     def test_validation(self):
         self.assertIsNone(group_link('https://splus.ir.evil.com/x'))

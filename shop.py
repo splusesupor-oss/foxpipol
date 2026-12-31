@@ -96,9 +96,12 @@ class Shop:
             owner_sent INTEGER NOT NULL DEFAULT 0, status_sent INTEGER NOT NULL DEFAULT 0,
             UNIQUE(user_id, source_message_id)
           );
+          CREATE TABLE IF NOT EXISTS shop_outbox_notified (
+            note_key TEXT PRIMARY KEY
+          );
         """)
         self.db.commit()
-        self.last_outbox_error = 0.0
+        self.last_outbox_error = float('-inf')  # warn_owner_id throttle; -inf so the first warning is never suppressed
 
     def owners(self):
         """Owner ids, preferring the ones whose account already started the bot."""
@@ -250,7 +253,7 @@ class Shop:
 
     def warn_owner_id(self, usable):
         """OWNER_ID points at an account the bot cannot message (never started it)."""
-        if time.monotonic() - self.last_outbox_error < 120:
+        if time.monotonic() - self.last_outbox_error < 3600:
             return
         self.last_outbox_error = time.monotonic()
         text = ("هشدار: ارسال سفارش‌ها به شناسه OWNER_ID تنظیم‌شده ناموفق است "
@@ -281,10 +284,23 @@ class Shop:
             except Exception:
                 pass
 
+    def _report_outbox_failure(self, note_key, message):
+        """Print a stuck-delivery warning only once per queued item.
+
+        flush() keeps retrying silently afterwards; previously the same
+        line was printed every two minutes until the order was delivered.
+        The marker is stored in SQLite, so restarts do not re-enable the
+        spam. Markers are pruned in flush() once the item leaves the queue.
+        """
+        with self.db:
+            cur = self.db.execute("INSERT OR IGNORE INTO shop_outbox_notified(note_key) VALUES (?)", (note_key,))
+        if cur.rowcount:
+            print(message, flush=True)
+
     def flush(self):
         # Pending delivery flags survive restarts; failed deliveries remain queued.
         ids = [r[0] for r in self.db.execute("SELECT id FROM shop_orders WHERE customer_sent=0 OR (owner_sent=0 AND status='pending') OR (status!='pending' AND status_sent=0) ORDER BY id LIMIT 20")]
-        errors = False
+        failed_orders = []
         for oid in ids:
             order = self.order(oid)
             tasks = []
@@ -298,8 +314,9 @@ class Shop:
                 try:
                     task(order)
                 except Exception:
-                    errors = True
+                    failed_orders.append(oid)
         edits = self.db.execute("SELECT order_id,message_id FROM shop_owner_edits ORDER BY order_id LIMIT 20").fetchall()
+        failed_edits = []
         for oid, mid in edits:
             try:
                 order = self.order(oid)
@@ -308,10 +325,26 @@ class Shop:
                 else:
                     with self.db: self.db.execute("DELETE FROM shop_owner_edits WHERE order_id=? AND message_id=?", (oid, mid))
             except Exception:
-                errors = True
-        if errors and time.monotonic() - self.last_outbox_error >= 120:
-            self.last_outbox_error = time.monotonic()
-            print("ارسال سفارش به کاربر یا مالک ناموفق بود؛ پیام در صف می‌ماند. مالک باید ربات را /start کند.",flush=True)
+                failed_edits.append((oid, mid))
+        for oid in dict.fromkeys(failed_orders):
+            self._report_outbox_failure(
+                f"order:{oid}",
+                f"ارسال سفارش #{oid} به کاربر یا مالک ناموفق بود؛ پیام در صف ماند و دوباره تلاش می‌شود. "
+                "مالک باید ربات را /start کند. (این هشدار برای این سفارش تکرار نمی‌شود.)")
+        for oid, mid in failed_edits:
+            self._report_outbox_failure(
+                f"edit:{oid}:{mid}",
+                f"به‌روزرسانی پیام سفارش #{oid} ناموفق بود؛ در صف ماند و دوباره تلاش می‌شود. "
+                "(این هشدار برای این پیام تکرار نمی‌شود.)")
+        # Drop markers for work that has left the queue, so the table stays
+        # small and a later failure of a new item is reported again.
+        pending = {r[0] for r in self.db.execute("SELECT id FROM shop_orders WHERE customer_sent=0 OR (owner_sent=0 AND status='pending') OR (status!='pending' AND status_sent=0)")}
+        queued_edits = {(r[0], r[1]) for r in self.db.execute("SELECT order_id,message_id FROM shop_owner_edits")}
+        keep = {f"order:{oid}" for oid in pending} | {f"edit:{oid}:{mid}" for oid, mid in queued_edits}
+        stale = [r[0] for r in self.db.execute("SELECT note_key FROM shop_outbox_notified") if r[0] not in keep]
+        if stale:
+            with self.db:
+                self.db.executemany("DELETE FROM shop_outbox_notified WHERE note_key=?", [(key,) for key in stale])
 
     def message(self, uid, sender, msg):
         text = msg.get('text')
