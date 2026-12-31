@@ -84,7 +84,7 @@ class Shop:
           );
           CREATE TABLE IF NOT EXISTS shop_tracking (user_id INTEGER PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS shop_owner_edits (
-            order_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL, message_id INTEGER NOT NULL, owner_id INTEGER,
             PRIMARY KEY(order_id, message_id)
           );
           CREATE TABLE IF NOT EXISTS shop_orders (
@@ -102,15 +102,26 @@ class Shop:
           );
         """)
         self.db.commit()
+        # Existing databases created shop_owner_edits without owner_id.
+        if "owner_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(shop_owner_edits)")}:
+            self.db.execute("ALTER TABLE shop_owner_edits ADD COLUMN owner_id INTEGER")
+            self.db.commit()
         self.last_outbox_error = float('-inf')  # warn_owner_id throttle; -inf so the first warning is never suppressed
 
-    def owners(self):
-        """Every known owner id, locally reachable ones first.
+    def global_owner_id(self):
+        """Numeric id of @support_fox (the single global owner), if known."""
+        admin = getattr(self.bot, 'admin_tools', None)
+        return admin.global_owner_id() if admin else None
 
-        Owners from a previous deployment of this same bot may not be in
-        this instance's members table yet (they have not /start-ed this
-        instance), but they can still receive messages without starting
-        again -- so never limit delivery to the locally recorded members.
+    def owners(self):
+        """Owner recipients for order deliveries.
+
+        Once the global owner (@support_fox) is known this is only that
+        account. Until then: every known owner id, locally reachable
+        ones first -- owners from a previous deployment of this same bot
+        may not be in this instance's members table yet (they have not
+        /start-ed this instance), but they can still receive messages
+        without starting again.
         """
         admin = self.bot.admin_tools
         usable = admin.usable_owners()
@@ -272,9 +283,12 @@ class Shop:
             except Exception:
                 pass
 
-    def update_owner_message(self, order, mid):
+    def update_owner_message(self, order, mid, owner_id=None):
         msg, keys = self.owner_view(order)
-        self.api.edit_picture_caption(self.owner_id, mid, msg, keys)
+        # The caption lives in the chat that received the photo (recorded
+        # at approve/reject time); normally that is the global owner.
+        target = owner_id or self.global_owner_id() or self.owner_id
+        self.api.edit_picture_caption(target, mid, msg, keys)
         with self.db:
             self.db.execute("DELETE FROM shop_owner_edits WHERE order_id=? AND message_id=?", (order['id'], mid))
 
@@ -352,13 +366,13 @@ class Shop:
                 failed_orders.append(oid)
             if order['status']=='pending' and not order['owner_sent']:
                 self._notify_customer_order_failed(order)
-        edits = self.db.execute("SELECT order_id,message_id FROM shop_owner_edits ORDER BY order_id LIMIT 20").fetchall()
+        edits = self.db.execute("SELECT order_id,message_id,owner_id FROM shop_owner_edits ORDER BY order_id LIMIT 20").fetchall()
         failed_edits = []
-        for oid, mid in edits:
+        for oid, mid, edit_owner_id in edits:
             try:
                 order = self.order(oid)
                 if order:
-                    self.update_owner_message(order, mid)
+                    self.update_owner_message(order, mid, edit_owner_id)
                 else:
                     with self.db: self.db.execute("DELETE FROM shop_owner_edits WHERE order_id=? AND message_id=?", (oid, mid))
             except Exception:
@@ -486,7 +500,7 @@ class Shop:
             new_status='approved' if part[1]=='approve' else 'rejected'
             with self.db:
                 changed=self.db.execute("UPDATE shop_orders SET status=?,status_sent=0 WHERE id=? AND status='pending'",(new_status,order['id'])).rowcount
-                self.db.execute("INSERT OR IGNORE INTO shop_owner_edits(order_id,message_id) VALUES (?,?)", (order['id'],mid))
+                self.db.execute("INSERT OR IGNORE INTO shop_owner_edits(order_id,message_id,owner_id) VALUES (?,?,?)", (order['id'],mid,chat_id))
             actual = new_status if changed else order['status']
             label = 'تأیید شده' if actual == 'approved' else 'رد شده'
             answer('سفارش ' + label + ' است.')

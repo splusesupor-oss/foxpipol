@@ -1,5 +1,6 @@
 """Owner-only member directory and resumable notification broadcasts."""
 import html
+import os
 import re
 import secrets
 import time
@@ -14,6 +15,9 @@ class AdminTools:
         names = getattr(bot, 'owner_usernames', None) or [getattr(bot, 'owner_username', '') or '']
         self.owner_usernames = {n.strip().lstrip('@').lower() for n in names if n and n.strip().lstrip('@')}
         self.owner_username = getattr(bot, 'owner_username', '') or ''
+        # The single global owner every owner-bound path routes to
+        # (default @support_fox; override with GLOBAL_OWNER_USERNAME).
+        self.global_owner_username = (os.environ.get("GLOBAL_OWNER_USERNAME", "support_fox") or "support_fox").strip().lstrip("@").lower()
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS members (
                 user_id INTEGER PRIMARY KEY, username TEXT, display_name TEXT
@@ -98,11 +102,38 @@ class AdminTools:
         """An id is usable only if that account has already talked to the bot."""
         return bool(self.db.execute('SELECT 1 FROM members WHERE user_id=?', (uid,)).fetchone())
 
+    def global_owner_id(self):
+        """Numeric id of the single global owner (@support_fox), if known.
+
+        Resolution order: an owner_ids row labelled with the global
+        username, then a members row carrying that username (recorded on
+        any message from that account). Returns None until that account
+        has been seen by this instance; callers then fall back to every
+        known owner id instead of dropping the message.
+        """
+        name = self.global_owner_username
+        if not name:
+            return None
+        row = self.db.execute(
+            "SELECT owner_id FROM owner_ids WHERE lower(label) IN (?,?) ORDER BY owner_id LIMIT 1",
+            ('@' + name, name)).fetchone()
+        if row:
+            return row[0]
+        row = self.db.execute(
+            "SELECT user_id FROM members WHERE lower(username)=? ORDER BY user_id LIMIT 1",
+            (name,)).fetchone()
+        return row[0] if row else None
+
     def usable_owners(self, primary=None):
         """Owner ids that can actually receive a private message, in priority order."""
         return [uid for uid in self.owner_recipients(primary) if self.reachable(uid)]
 
     def owner_recipients(self, primary=None):
+        # Single global owner: once @support_fox is known, every
+        # owner-bound path (orders, alerts, status notices) goes there.
+        global_id = self.global_owner_id()
+        if global_id is not None:
+            return [global_id]
         ids = []
         for uid in [self.owner, primary, *self.owners()]:
             if type(uid) is int and uid > 0 and uid not in ids:

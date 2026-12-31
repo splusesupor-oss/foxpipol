@@ -246,6 +246,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
         self.assertEqual(len([a for a in self.api.sent if a[0]=='photo' and a[1]==777]),1)
 
+    def test_global_owner_support_fox_receives_all_order_paths(self):
+        # @support_fox (555) has talked to this instance; he is the single
+        # global owner, so every owner-bound path must end up at him only.
+        self.message(555,'/start',username='support_fox')
+        self.assertEqual(self.bot.shop.global_owner_id(),555)
+        self.assertEqual(self.bot.admin_tools.owner_recipients(),[555])
+        self.assertEqual(self.bot.shop.owners(),[555])
+        self.bot.admin_tools.add_owner(777,'previous-instance')
+        pm=self.prepare(); self.receipt(111,pm,10)
+        self.api.fail_owner=True  # configured OWNER_ID (999) is unreachable; must not matter
+        self.bot.shop.flush()
+        self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
+        self.assertEqual(len([a for a in self.api.sent if a[0]=='photo' and a[1]==555]),1)
+        self.assertEqual(len([a for a in self.api.sent if a[0]=='photo' and a[1] in (999,777)]),0)
+        # Approve as the global owner: caption edit and status notice go to him only.
+        self.cb(555,777,'shop:approve:1')
+        self.bot.shop.flush()
+        edits=[a for a in self.api.sent if a[0]=='edit_photo']
+        self.assertTrue(edits and all(a[1]==555 for a in edits))
+        status_notes=[a for a in self.api.sent if a[0]=='text' and 'وضعیتش' in a[2]]
+        self.assertTrue(status_notes and all(a[1]==555 for a in status_notes))
+
     def test_validation(self):
         self.assertIsNone(group_link('https://splus.ir.evil.com/x'))
         self.assertIsNone(group_link('http://splus.ir/x'))
