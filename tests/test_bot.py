@@ -86,7 +86,7 @@ class BotTests(unittest.TestCase):
         self.app.handle(event(self.owner, "ABC درصد ۲۰ ۳"))
         self.assertEqual(self.store.code("ABC"), ("percent", 20, 3, 0, 1))
         self.app.handle(event(self.user, "کد تخفیف"))
-        self.assertIn("FOXPOLIBOT", self.api.sent[-1][1])
+        self.assertEqual(self.api.sent[-1][1], "فعلا کد تخفیفی موجود نیست")
         self.assertIsNone(self.store.user(self.user)[1])
         self.app.handle(event(self.owner, "غیرفعال‌سازی کد"))
         self.app.handle(event(self.owner, "abc"))

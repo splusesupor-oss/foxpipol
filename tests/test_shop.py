@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bot import Bot, Store
-from shop import CODE, PLANS, group_link, phone_number
+from shop import NO_DISCOUNT_MESSAGE, PLANS, group_link, phone_number
 
 
 class MockApi:
@@ -55,24 +55,27 @@ class WorkflowTests(unittest.TestCase):
         if not username: self.message(uid,'۰۹۱۲۱۲۳۴۵۶۷')
         return self.bot.shop.draft(uid)['plan_message']
     def discount(self,uid,planmid,username='buyer'):
+        # Discounts are disabled: clicking the coupon button only
+        # informs the user that no discount code is currently available.
         self.cb(uid,planmid,'shop:coupon')
-        self.message(uid,CODE,username=username)
+        self.assertEqual(self.api.sent[-1][2],NO_DISCOUNT_MESSAGE)
+        self.assertEqual(self.bot.shop.draft(uid)['stage'],'plan')
+        self.assertFalse(self.bot.shop.draft(uid)['coupon'])
     def receipt(self,uid,planmid,days,username='buyer'):
         self.cb(uid,planmid,f'shop:plan:{days}')
         draft=self.bot.shop.draft(uid); self.assertEqual(draft['stage'],'pay')
         self.cb(uid,draft['payment_message'],'shop:receipt')
         return self.message(uid,username=username,photo='valid-photo-id')
-    def test_end_to_end_discount_receipt_owner_approval_and_tracking(self):
+    def test_end_to_end_receipt_owner_approval_and_tracking(self):
         pm=self.prepare()
         self.discount(111,pm)
-        edit=self.api.sent[-2]
-        self.assertEqual(edit[0],'edit')
-        for expected in ('30 روزه » 95,000','37 روزه » 160,000','40 روزه » 180,000','5 روزه » 25,000','10 روزه » 45,000','15 روزه » 70,000','20 روزه » 90,000'):
-            self.assertIn(expected,edit[2])
-        self.assertEqual(len(edit[3]['inline_keyboard']),9)
+        shown=[a for a in self.api.sent if a[0]=='inline' and a[1]==111][-1]
+        for expected in ('5 روزه » 15,000','10 روزه » 30,000','15 روزه » 40,000','20 روزه » 55,000','30 روزه » 88,000','37 روزه » 100,000','40 روزه » 130,000'):
+            self.assertIn(expected,shown[2])
+        self.assertEqual(len(shown[3]['inline_keyboard']),9)
         receipt=self.receipt(111,pm,30)
         order=self.bot.shop.order(1)
-        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,95000,CODE,'pending'))
+        self.assertEqual((order['days'],order['amount'],order['coupon'],order['status']),(30,88000,None,'pending'))
         self.assertRegex(order['tracking'],r'^\d{4}$')
         self.bot.shop.flush()
         customer=[a for a in self.api.sent if a[0]=='inline' and a[1]==111 and 'سفارش شما ثبت شد' in a[2]]
@@ -88,31 +91,31 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('تأیید شده',self.api.sent[-1][2])
         self.message(112,'پیگیری سفارش'); self.message(112,order['tracking'])
         self.assertIn('پیدا نشد',self.api.sent[-1][2])
-        self.assertFalse(self.bot.shop.coupon_available(111,'buyer'))
-        self.assertFalse(self.bot.shop.coupon_available(112,'BUYER'))
-    def test_reject_releases_coupon_and_persists_outbox(self):
+    def test_reject_persists_outbox(self):
         pm=self.prepare(); self.discount(111,pm); self.receipt(111,pm,37)
         self.api.fail_owner=True; self.bot.shop.flush()
         self.assertEqual(self.bot.shop.order(1)['owner_sent'],0)
         self.api.fail_owner=False; self.bot.shop.flush(); self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
         self.cb(999,777,'shop:reject:1');self.bot.shop.flush()
         self.assertEqual(self.bot.shop.order(1)['status'],'rejected')
-        self.assertTrue(self.bot.shop.coupon_available(111,'buyer'))
         self.assertTrue(any('نامعتبر بودن' in x[2] for x in self.api.sent))
         self.message(111,'پیگیری سفارش');self.message(111,self.bot.shop.order(1)['tracking'])
         self.assertIn('لغو شده',self.api.sent[-1][2])
-    def test_reservation_blocks_other_username_and_cancel_releases(self):
-        p1=self.prepare(111,'SameName');self.discount(111,p1,'SameName')
-        self.cb(111,p1,'shop:plan:30')
-        self.assertFalse(self.bot.shop.coupon_available(222,'samename'))
-        draft=self.bot.shop.draft(111)
-        self.cb(111,draft['payment_message'],'shop:cancel')
-        self.assertTrue(self.bot.shop.coupon_available(222,'samename'))
-    def test_short_plan_never_gets_discount_or_consumes_coupon(self):
+    def test_coupon_button_and_menu_show_no_discount_message(self):
+        pm=self.prepare(111,'buyer')
+        self.discount(111,pm)
+        # The main-menu discount button gives the same message.
+        self.message(111,'کد تخفیف',username='buyer')
+        self.assertEqual(self.api.sent[-1][2],NO_DISCOUNT_MESSAGE)
+        # Typing the old code does not apply anything; draft stays on plan stage.
+        self.message(111,'FOXPOLIBOT',username='buyer')
+        self.assertEqual(self.bot.shop.draft(111)['stage'],'plan')
+        self.assertFalse(self.bot.shop.draft(111)['coupon'])
+    def test_all_plans_charge_list_price(self):
+        self.assertEqual(PLANS,{5:15000,10:30000,15:40000,20:55000,30:88000,37:100000,40:130000})
         pm=self.prepare();self.discount(111,pm);self.receipt(111,pm,5)
         row=self.bot.shop.order(1)
-        self.assertEqual(row['amount'],PLANS[5]); self.assertIsNone(row['coupon'])
-        self.assertTrue(self.bot.shop.coupon_available(111,'buyer'))
+        self.assertEqual(row['amount'],15000); self.assertIsNone(row['coupon'])
     def test_no_username_phone_and_invalid_receipt(self):
         pm=self.prepare(111,None)
         self.assertEqual(self.bot.shop.draft(111)['contact'],'09121234567')
@@ -137,12 +140,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.bot.shop.order(1)['customer_sent'],0)
         self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
 
-    def test_start_does_not_abandon_payment_or_coupon_reservation(self):
+    def test_start_does_not_abandon_payment(self):
         pm=self.prepare(); self.discount(111,pm); self.cb(111,pm,'shop:plan:30')
         before=self.bot.shop.draft(111)
         self.message(111,'/start',username='buyer')
         self.assertEqual(self.bot.shop.draft(111)['payment_message'],before['payment_message'])
-        self.assertFalse(self.bot.shop.coupon_available(222,'buyer'))
         self.message(111,'خرید ربات',username='buyer')
         self.assertEqual(self.bot.shop.draft(111)['payment_message'],before['payment_message'])
 

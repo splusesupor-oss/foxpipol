@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-from shop import Shop, ShopError
+from shop import NO_DISCOUNT_MESSAGE, Shop, ShopError
 from admin_tools import AdminTools
 
 ROOT = Path(__file__).resolve().parent
@@ -560,8 +560,8 @@ class Bot:
                 raise ApiError("ارسال قوانین تأیید نشد؛ شناسه پیام معتبر دریافت نشد.")
             self.store.set_rules_pending(uid, message_id)
         elif text == "کد تخفیف":
-            self.store.state(uid, "discount")
-            self.api.send(chat_id, "کد تخفیف را ارسال کنید. برای لغو بنویسید: انصراف")
+            self.store.state(uid, None)
+            self.api.send(chat_id, NO_DISCOUNT_MESSAGE)
         elif text == "پشتیبانی":
             self.store.state(uid, None)
             self.api.send(
@@ -591,13 +591,9 @@ class Bot:
             self.store.state(uid, None)
             self.api.send(chat_id, "کد تخفیف غیرفعال شد.", ADMIN)
         elif state == "discount":
-            code = normalize_code(text)
-            record = self.store.code(code) if code else None
-            if not record or not record[4] or (record[2] is not None and record[3] >= record[2]):
-                self.api.send(chat_id, "کد معتبر یا فعال نیست؛ دوباره تلاش کنید یا انصراف را بزنید.")
-                return
-            self.store.save_code(uid, code)
-            self.api.send(chat_id, "کد ثبت شد. خرید و پرداخت هنوز فعال نیست و تخفیف فعلاً به سفارشی اعمال نشده است.")
+            # Legacy state from before discounts were disabled.
+            self.store.state(uid, None)
+            self.api.send(chat_id, NO_DISCOUNT_MESSAGE)
         else:
             self.api.send(chat_id, "یکی از گزینه‌های منو را انتخاب کنید.")
 
