@@ -172,16 +172,32 @@ class WorkflowTests(unittest.TestCase):
                 self.bot.shop.flush()
                 self.assertEqual(self.bot.shop.order(order_id)['status'],'approved' if action=='approve' else 'rejected')
 
-    def test_edit_retry_survives_restart_and_user_notification(self):
+    def test_caption_edit_failure_replaces_message_with_final_buttons(self):
         pm=self.prepare(); self.receipt(111,pm,10); self.bot.shop.flush()
         self.api.fail_edit=True
-        self.cb(999,777,'shop:approve:1'); self.bot.shop.flush()
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],1)
+        self.cb(999,777,'shop:approve:1')
+        # No status toast: the button itself carries the final state.
+        answers=[c for c in self.api.calls if c[0]=='answerCallbackQuery']
+        self.assertNotIn('text',answers[-1][1])
+        # Caption edit was rejected -> old message replaced by a fresh one
+        # whose only button is the final ✅ تأیید شده.
+        self.assertTrue(any(c[0]=='deleteMessage' and c[1]=={'chat_id':999,'message_id':777} for c in self.api.calls))
+        photos=[a for a in self.api.sent if a[0]=='photo' and a[1]==999]
+        self.assertTrue(any('وضعیت: تأیید شده' in a[2] and a[3][0]['inline_keyboard'][0][0]['text']=='✅ تأیید شده' and a[3][0]['inline_keyboard'][0][0]['callback_data']=='shop:status:1' for a in photos))
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],0)
+        self.bot.shop.flush()
         self.assertEqual(self.bot.shop.order(1)['status_sent'],1)
+
+    def test_caption_update_queue_survives_restart_when_replace_also_fails(self):
+        pm=self.prepare(); self.receipt(111,pm,10); self.bot.shop.flush()
+        self.api.fail_edit=True; self.api.fail_owner=True
+        self.cb(999,777,'shop:approve:1')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],1)
         self.store.db.close()
         self.store=Store(Path(self.temp.name)/'db.sqlite3')
         self.bot=Bot(self.api,self.store,999,'owner','support')
-        self.api.fail_edit=False; self.bot.shop.flush()
+        self.api.fail_edit=False; self.api.fail_owner=False
+        self.bot.shop.flush()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_owner_edits').fetchone()[0],0)
         self.assertTrue(any(x[0]=='edit_photo' and x[3][0]==777 and 'تأیید شده' in x[2] for x in self.api.sent))
 

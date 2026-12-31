@@ -288,7 +288,20 @@ class Shop:
         # The caption lives in the chat that received the photo (recorded
         # at approve/reject time); normally that is the global owner.
         target = owner_id or self.global_owner_id() or self.owner_id
-        self.api.edit_picture_caption(target, mid, msg, keys)
+        try:
+            self.api.edit_picture_caption(target, mid, msg, keys)
+        except Exception:
+            # The button itself must end up showing the final state
+            # (✅ تأیید شده / ❌ رد شده) even when the platform rejects
+            # caption edits for this message: replace it with a fresh
+            # copy carrying the final buttons. If the resend also fails,
+            # the exception propagates and the queued edit row is kept
+            # for the next flush() retry.
+            try:
+                self.api.call('deleteMessage', {'chat_id': target, 'message_id': mid})
+            except Exception:
+                pass
+            self.api.send_picture(target, msg, keys, photo_id=order['receipt_file_id'])
         with self.db:
             self.db.execute("DELETE FROM shop_owner_edits WHERE order_id=? AND message_id=?", (order['id'], mid))
 
@@ -501,9 +514,16 @@ class Shop:
             with self.db:
                 changed=self.db.execute("UPDATE shop_orders SET status=?,status_sent=0 WHERE id=? AND status='pending'",(new_status,order['id'])).rowcount
                 self.db.execute("INSERT OR IGNORE INTO shop_owner_edits(order_id,message_id,owner_id) VALUES (?,?,?)", (order['id'],mid,chat_id))
-            actual = new_status if changed else order['status']
-            label = 'تأیید شده' if actual == 'approved' else 'رد شده'
-            answer('سفارش ' + label + ' است.')
+            # Turn this very button into ✅ تأیید شده / ❌ رد شده right
+            # away; the queued edit in flush() remains as a backup. The
+            # final state is shown by the button itself, not by a toast.
+            try:
+                fresh = self.order(order['id'])
+                if fresh:
+                    self.update_owner_message(fresh, mid, chat_id)
+            except Exception:
+                pass
+            answer()
             return True
         if data == 'shop:cancel':
             if not draft or mid not in (draft['plan_message'],draft['payment_message']): answer('درخواست معتبر نیست.'); return True
