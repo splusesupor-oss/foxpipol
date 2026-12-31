@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 PLANS = {5: 15000, 10: 30000, 15: 40000, 20: 55000, 30: 88000, 37: 100000, 40: 130000}
 NO_DISCOUNT_MESSAGE = "فعلا کد تخفیفی موجود نیست"
+CUSTOMER_FAILURE_MESSAGE = "ثبت سفارش ناموفق بود دوباره تلاش کنید"
 CARD = "6277601447969161"
 CARD_IMAGE = "assets/payment_card.jpg"
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -104,10 +105,16 @@ class Shop:
         self.last_outbox_error = float('-inf')  # warn_owner_id throttle; -inf so the first warning is never suppressed
 
     def owners(self):
-        """Owner ids, preferring the ones whose account already started the bot."""
+        """Every known owner id, locally reachable ones first.
+
+        Owners from a previous deployment of this same bot may not be in
+        this instance's members table yet (they have not /start-ed this
+        instance), but they can still receive messages without starting
+        again -- so never limit delivery to the locally recorded members.
+        """
         admin = self.bot.admin_tools
         usable = admin.usable_owners()
-        return usable or admin.owner_recipients()
+        return usable + [uid for uid in admin.owner_recipients() if uid not in usable]
 
     def is_owner(self, uid):
         return uid == self.owner_id or uid in self.bot.admin_tools.owners()
@@ -239,7 +246,7 @@ class Shop:
         usable = self.bot.admin_tools.usable_owners()
         if self.owner_id not in usable:
             # OWNER_ID cannot receive private messages; tell the owner accounts that can.
-            self.warn_owner_id(usable)
+            self.warn_owner_id(self.owners())
         for uid in self.owners():
             try:
                 self.api.send_picture(uid,msg,keys,photo_id=order['receipt_file_id'])
@@ -276,13 +283,29 @@ class Shop:
                if order['status']=='approved' else "سفارش شما به دلیل نامعتبر بودن رد شد")
         self.api.send(order['user_id'],msg)
         with self.db: self.db.execute("UPDATE shop_orders SET status_sent=1 WHERE id=? AND status=?",(order['id'],order['status']))
-        usable = self.bot.admin_tools.usable_owners()
-        for uid in usable:
+        for uid in self.owners():
             try:
                 if uid != order['user_id']:
                     self.api.send(uid, f"سفارش #{order['id']} ({order['tracking']}) وضعیتش «{'تأیید شده' if order['status']=='approved' else 'رد شده'}» شد.")
             except Exception:
                 pass
+
+    def _notify_customer_order_failed(self, order):
+        """Tell the customer once that registration failed (owner unreachable).
+
+        Only marked as sent when the message actually went through; if the
+        customer is unreachable right now, flush() retries quietly later.
+        The marker is pruned once the order leaves the queue.
+        """
+        key = f"custfail:{order['id']}"
+        if self.db.execute("SELECT 1 FROM shop_outbox_notified WHERE note_key=?", (key,)).fetchone():
+            return
+        try:
+            self.api.send(order['user_id'], CUSTOMER_FAILURE_MESSAGE)
+        except Exception:
+            return
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO shop_outbox_notified(note_key) VALUES (?)", (key,))
 
     def _report_outbox_failure(self, note_key, message):
         """Print a stuck-delivery warning only once per queued item.
@@ -303,18 +326,32 @@ class Shop:
         failed_orders = []
         for oid in ids:
             order = self.order(oid)
-            tasks = []
-            if not order['customer_sent']:
-                tasks.append(self.send_customer_order)
+            if not order:
+                continue
+            failed = False
+            # Owner first: the customer's "ثبت شد" confirmation is sent only
+            # once the owner actually has the receipt. Until then the
+            # customer gets the failure notice below instead of silence.
             if order['status']=='pending' and not order['owner_sent']:
-                tasks.append(self.send_owner_order)
-            if order['status']!='pending' and not order['status_sent']:
-                tasks.append(self.send_status)
-            for task in tasks:
                 try:
-                    task(order)
+                    self.send_owner_order(order)
+                    order = self.order(oid) or order
                 except Exception:
-                    failed_orders.append(oid)
+                    failed = True
+            if not order['customer_sent'] and (order['status']!='pending' or order['owner_sent']):
+                try:
+                    self.send_customer_order(order)
+                except Exception:
+                    failed = True
+            if order['status']!='pending' and not order['status_sent']:
+                try:
+                    self.send_status(order)
+                except Exception:
+                    failed = True
+            if failed:
+                failed_orders.append(oid)
+            if order['status']=='pending' and not order['owner_sent']:
+                self._notify_customer_order_failed(order)
         edits = self.db.execute("SELECT order_id,message_id FROM shop_owner_edits ORDER BY order_id LIMIT 20").fetchall()
         failed_edits = []
         for oid, mid in edits:
@@ -340,7 +377,7 @@ class Shop:
         # small and a later failure of a new item is reported again.
         pending = {r[0] for r in self.db.execute("SELECT id FROM shop_orders WHERE customer_sent=0 OR (owner_sent=0 AND status='pending') OR (status!='pending' AND status_sent=0)")}
         queued_edits = {(r[0], r[1]) for r in self.db.execute("SELECT order_id,message_id FROM shop_owner_edits")}
-        keep = {f"order:{oid}" for oid in pending} | {f"edit:{oid}:{mid}" for oid, mid in queued_edits}
+        keep = {f"order:{oid}" for oid in pending} | {f"custfail:{oid}" for oid in pending} | {f"edit:{oid}:{mid}" for oid, mid in queued_edits}
         stale = [r[0] for r in self.db.execute("SELECT note_key FROM shop_outbox_notified") if r[0] not in keep]
         if stale:
             with self.db:

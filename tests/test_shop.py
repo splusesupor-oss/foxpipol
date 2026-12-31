@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bot import Bot, Store
-from shop import NO_DISCOUNT_MESSAGE, PLANS, group_link, phone_number
+from shop import CUSTOMER_FAILURE_MESSAGE, NO_DISCOUNT_MESSAGE, PLANS, group_link, phone_number
 
 
 class MockApi:
@@ -213,6 +213,38 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(out.getvalue(),'')
         self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shop_outbox_notified').fetchone()[0],0)
+
+    def test_customer_told_once_when_owner_delivery_fails(self):
+        pm=self.prepare(); self.receipt(111,pm,10)
+        self.api.fail_owner=True
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.bot.shop.flush()
+            self.bot.shop.flush()
+        # Customer is told once, and gets no false "ثبت شد" confirmation yet.
+        notices=[a for a in self.api.sent if a[0]=='text' and a[1]==111 and a[2]==CUSTOMER_FAILURE_MESSAGE]
+        self.assertEqual(len(notices),1)
+        order=self.bot.shop.order(1)
+        self.assertEqual((order['customer_sent'],order['owner_sent']),(0,0))
+        self.assertFalse(any(a[0]=='inline' and a[1]==111 and 'سفارش شما ثبت شد' in a[2] for a in self.api.sent))
+        # Once the owner receives the receipt, the confirmation follows.
+        self.api.fail_owner=False; self.bot.shop.flush()
+        order=self.bot.shop.order(1)
+        self.assertEqual((order['customer_sent'],order['owner_sent']),(1,1))
+        self.assertEqual(len([a for a in self.api.sent if a[0]=='inline' and a[1]==111 and 'سفارش شما ثبت شد' in a[2]]),1)
+        self.assertEqual(len([a for a in self.api.sent if a[0]=='text' and a[1]==111 and a[2]==CUSTOMER_FAILURE_MESSAGE]),1)
+
+    def test_previous_owner_not_in_members_still_receives_order(self):
+        # Owner 999 is a locally recorded member whose delivery fails;
+        # owner 777 is known from a previous deployment but has not
+        # talked to this instance (no members row, no new /start).
+        self.message(999,'/start')
+        self.bot.admin_tools.add_owner(777,'previous-instance')
+        self.assertFalse(self.bot.admin_tools.reachable(777))
+        pm=self.prepare(); self.receipt(111,pm,10)
+        self.api.fail_owner=True  # delivery to 999 fails, others succeed
+        self.bot.shop.flush()
+        self.assertEqual(self.bot.shop.order(1)['owner_sent'],1)
+        self.assertEqual(len([a for a in self.api.sent if a[0]=='photo' and a[1]==777]),1)
 
     def test_validation(self):
         self.assertIsNone(group_link('https://splus.ir.evil.com/x'))
